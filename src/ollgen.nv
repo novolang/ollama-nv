@@ -46,6 +46,7 @@
 use std.json
 use std.list
 use promptmsg
+use ollfault
 
 // How long the model stays loaded after a request.
 pub enum OllKeepAlive

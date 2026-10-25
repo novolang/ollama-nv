@@ -30,6 +30,8 @@
 // is the call, and it belongs where the arithmetic is.
 
 use std.list
+use ollfault
+use ollgen
 
 // One embedding request.
 pub struct OllEmbedRequest

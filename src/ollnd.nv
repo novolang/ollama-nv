@@ -43,6 +43,7 @@
 
 use std.bytes
 use std.json
+use ollfault
 
 // The reader between "some bytes turned up" and "here is an object".
 //

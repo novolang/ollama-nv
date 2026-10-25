@@ -20,6 +20,7 @@
 
 use std.json
 use std.list
+use ollfault
 
 // The default address `ollama serve` listens on.
 pub const OLL_DEFAULT_BASE_URL = "http://127.0.0.1:11434"

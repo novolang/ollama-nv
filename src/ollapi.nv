@@ -25,6 +25,12 @@
 // the proxy wants, through `llmcreq.with_header`.
 
 use llmcreq
+use ollembed
+use ollfault
+use ollgen
+use ollmodel
+use ollnd
+use ollpull
 
 // An `LlmcProvider` pointed at a local server.
 //
