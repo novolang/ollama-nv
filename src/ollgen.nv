@@ -2,8 +2,6 @@
 // replies, and the four things this API carries that its own
 // OpenAI-compatible endpoint drops.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[]` throughout.  A request is a value, a reply is a value.
 //
 // **WHY THIS PACKAGE EXISTS AT ALL**, given that the same server
@@ -45,8 +43,12 @@
 
 use std.json
 use std.list
+use std.str
 use promptmsg
+use llmcreply
 use ollfault
+use ollmodel
+use ollnd
 
 // How long the model stays loaded after a request.
 pub enum OllKeepAlive
@@ -73,7 +75,21 @@ pub enum OllKeepAlive
 //     // : -1
 // ```
 pub fn keep_alive_value(k: OllKeepAlive) -> Str []
-    todo("ollama-nv.ollgen.keep_alive_value")
+    match k
+        OllKeepDefault    => ""
+        OllKeepForever    => "-1"
+        OllKeepNone       => "0"
+        OllKeepSeconds(n) => str.from_int(n)
+
+// The `keep_alive` member of a body: none for the server's default, and
+// a number of seconds otherwise, because the server reads a bare number
+// as seconds and a bare numeral in a string as a malformed duration.
+fn keep_alive_pairs(k: OllKeepAlive) -> [(Str, JsonValueH)]
+    match k
+        OllKeepDefault    => []
+        OllKeepForever    => [("keep_alive", json.int(-1))]
+        OllKeepNone       => [("keep_alive", json.int(0))]
+        OllKeepSeconds(n) => [("keep_alive", json.int(n))]
 
 // The sampling and runtime options this server takes.
 //
@@ -121,7 +137,20 @@ pub struct OllOptions
 //     // : -1
 // ```
 pub fn options() -> OllOptions []
-    todo("ollama-nv.ollgen.options")
+    OllOptions { num_ctx: -1, num_predict: -1, temperature: -1.0, top_p: -1.0, top_k: -1,
+                 min_p: -1.0, repeat_penalty: -1.0, repeat_last_n: -1, mirostat: -1,
+                 mirostat_tau: -1.0, mirostat_eta: -1.0, seed: -1, stop: [], num_gpu: -1,
+                 num_thread: -1 }
+
+// The options with five of their fields replaced.
+fn reoption(o: OllOptions, num_ctx: Int, num_predict: Int, temperature: Float, seed: Int,
+            num_gpu: Int) -> OllOptions
+    OllOptions { num_ctx: num_ctx, num_predict: num_predict, temperature: temperature,
+                 top_p: o.top_p, top_k: o.top_k, min_p: o.min_p,
+                 repeat_penalty: o.repeat_penalty, repeat_last_n: o.repeat_last_n,
+                 mirostat: o.mirostat, mirostat_tau: o.mirostat_tau,
+                 mirostat_eta: o.mirostat_eta, seed: seed, stop: o.stop,
+                 num_gpu: num_gpu, num_thread: o.num_thread }
 
 // The same options with a context window.
 //
@@ -133,7 +162,7 @@ pub fn options() -> OllOptions []
 //     // : 8192
 // ```
 pub fn with_num_ctx(o: OllOptions, n: Int) -> OllOptions []
-    todo("ollama-nv.ollgen.with_num_ctx")
+    reoption(o, n, o.num_predict, o.temperature, o.seed, o.num_gpu)
 
 // The same options with a reply cap.
 //
@@ -145,7 +174,7 @@ pub fn with_num_ctx(o: OllOptions, n: Int) -> OllOptions []
 //     // : 256
 // ```
 pub fn with_num_predict(o: OllOptions, n: Int) -> OllOptions []
-    todo("ollama-nv.ollgen.with_num_predict")
+    reoption(o, o.num_ctx, n, o.temperature, o.seed, o.num_gpu)
 
 // The same options with a temperature.
 //
@@ -156,7 +185,7 @@ pub fn with_num_predict(o: OllOptions, n: Int) -> OllOptions []
 //     println("${ollgen.with_temperature(ollgen.options(), 0.0).temperature}")
 // ```
 pub fn with_temperature(o: OllOptions, t: Float) -> OllOptions []
-    todo("ollama-nv.ollgen.with_temperature")
+    reoption(o, o.num_ctx, o.num_predict, t, o.seed, o.num_gpu)
 
 // The same options with a seed.
 //
@@ -172,7 +201,7 @@ pub fn with_temperature(o: OllOptions, t: Float) -> OllOptions []
 //     // : 7
 // ```
 pub fn with_seed(o: OllOptions, seed: Int) -> OllOptions []
-    todo("ollama-nv.ollgen.with_seed")
+    reoption(o, o.num_ctx, o.num_predict, o.temperature, seed, o.num_gpu)
 
 // The same options with a GPU layer count.
 //
@@ -184,7 +213,19 @@ pub fn with_seed(o: OllOptions, seed: Int) -> OllOptions []
 //     // : 33
 // ```
 pub fn with_num_gpu(o: OllOptions, n: Int) -> OllOptions []
-    todo("ollama-nv.ollgen.with_num_gpu")
+    reoption(o, o.num_ctx, o.num_predict, o.temperature, o.seed, n)
+
+// An integer option as a member, absent when unset.
+fn int_member(name: Str, n: Int) -> [(Str, JsonValueH)]
+    if n == -1
+        return []
+    [(name, json.int(n))]
+
+// A float option as a member, absent when negative.
+fn float_member(name: Str, f: Float) -> [(Str, JsonValueH)]
+    if f < 0.0
+        return []
+    [(name, json.float(f))]
 
 // The options as the server's `options` object.
 //
@@ -201,7 +242,24 @@ pub fn with_num_gpu(o: OllOptions, n: Int) -> OllOptions []
 //     // : object
 // ```
 pub fn encode_options(o: OllOptions) -> JsonValueH []
-    todo("ollama-nv.ollgen.encode_options")
+    var pairs: [(Str, JsonValueH)] = []
+    list.append(pairs, int_member("num_ctx", o.num_ctx))
+    list.append(pairs, int_member("num_predict", o.num_predict))
+    list.append(pairs, float_member("temperature", o.temperature))
+    list.append(pairs, float_member("top_p", o.top_p))
+    list.append(pairs, int_member("top_k", o.top_k))
+    list.append(pairs, float_member("min_p", o.min_p))
+    list.append(pairs, float_member("repeat_penalty", o.repeat_penalty))
+    list.append(pairs, int_member("repeat_last_n", o.repeat_last_n))
+    list.append(pairs, int_member("mirostat", o.mirostat))
+    list.append(pairs, float_member("mirostat_tau", o.mirostat_tau))
+    list.append(pairs, float_member("mirostat_eta", o.mirostat_eta))
+    list.append(pairs, int_member("seed", o.seed))
+    if list.len(o.stop) > 0
+        list.push(pairs, ("stop", json.array(list.map(o.stop, t => json.string(t)))))
+    list.append(pairs, int_member("num_gpu", o.num_gpu))
+    list.append(pairs, int_member("num_thread", o.num_thread))
+    json.object(pairs)
 
 // What shape the reply must take.
 pub enum OllFormat
@@ -243,6 +301,32 @@ pub struct OllGenerate
     // novollm's KV pool meet.
     context: [Int]
 
+// The members every request body shares: the options, the residency and
+// the format, each left out when it says nothing.
+fn shared_pairs(f: OllFormat, o: OllOptions, k: OllKeepAlive) -> [(Str, JsonValueH)]
+    var pairs: [(Str, JsonValueH)] = []
+    match f
+        OllFormatText      => 0
+        OllFormatJson      => list.push(pairs, ("format", json.string("json")))
+        OllFormatSchema(v) => list.push(pairs, ("format", v))
+    let opts = encode_options(o)
+    if (json.len(opts) ?? 0) > 0
+        list.push(pairs, ("options", opts))
+    list.append(pairs, keep_alive_pairs(k))
+    pairs
+
+// The strings of a list as a JSON array.
+fn strings_json(xs: [Str]) -> JsonValueH
+    json.array(list.map(xs, t => json.string(t)))
+
+// A generate request with its options, residency, context and `raw` flag
+// replaced.
+fn regenerate(g: OllGenerate, o: OllOptions, k: OllKeepAlive, context: [Int],
+              raw: Bool) -> OllGenerate
+    OllGenerate { model: g.model, prompt_text: g.prompt_text, suffix: g.suffix,
+                  sys_prompt: g.sys_prompt, images: g.images, raw: raw, format: g.format,
+                  options: o, keep_alive: k, context: context }
+
 // A `/api/generate` request for a model and a prompt.
 //
 // ```novo
@@ -253,7 +337,9 @@ pub struct OllGenerate
 //     // : llama3
 // ```
 pub fn generate(model: Str, prompt_text: Str) -> OllGenerate []
-    todo("ollama-nv.ollgen.generate")
+    OllGenerate { model: model, prompt_text: prompt_text, suffix: "", sys_prompt: "",
+                  images: [], raw: false, format: OllFormatText, options: options(),
+                  keep_alive: OllKeepDefault, context: [] }
 
 // The same request with options.
 //
@@ -267,7 +353,7 @@ pub fn generate(model: Str, prompt_text: Str) -> OllGenerate []
 //     // : 4096
 // ```
 pub fn with_options(g: OllGenerate, o: OllOptions) -> OllGenerate []
-    todo("ollama-nv.ollgen.with_options")
+    regenerate(g, o, g.keep_alive, g.context, g.raw)
 
 // The same request with a residency.
 //
@@ -280,7 +366,7 @@ pub fn with_options(g: OllGenerate, o: OllOptions) -> OllGenerate []
 //     // : -1
 // ```
 pub fn with_keep_alive(g: OllGenerate, k: OllKeepAlive) -> OllGenerate []
-    todo("ollama-nv.ollgen.with_keep_alive")
+    regenerate(g, g.options, k, g.context, g.raw)
 
 // The same request continuing a previous reply's context.
 //
@@ -293,7 +379,7 @@ pub fn with_keep_alive(g: OllGenerate, k: OllKeepAlive) -> OllGenerate []
 //     // : 3
 // ```
 pub fn with_context(g: OllGenerate, context: [Int]) -> OllGenerate []
-    todo("ollama-nv.ollgen.with_context")
+    regenerate(g, g.options, g.keep_alive, context, g.raw)
 
 // The same request with the chat template bypassed.
 //
@@ -305,7 +391,7 @@ pub fn with_context(g: OllGenerate, context: [Int]) -> OllGenerate []
 //     // : true
 // ```
 pub fn raw(g: OllGenerate) -> OllGenerate []
-    todo("ollama-nv.ollgen.raw")
+    regenerate(g, g.options, g.keep_alive, g.context, true)
 
 // The `/api/generate` body.
 //
@@ -318,7 +404,23 @@ pub fn raw(g: OllGenerate) -> OllGenerate []
 //         Err(_) => false
 // ```
 pub fn encode_generate(g: OllGenerate, stream: Bool) -> Result<JsonValueH, OllFault> []
-    todo("ollama-nv.ollgen.encode_generate")
+    if not ollmodel.is_reference(g.model)
+        return Err(OllBadModelName(g.model))
+    var pairs: [(Str, JsonValueH)] = [("model", json.string(g.model)),
+                                      ("prompt", json.string(g.prompt_text)),
+                                      ("stream", json.bool(stream))]
+    if g.suffix != ""
+        list.push(pairs, ("suffix", json.string(g.suffix)))
+    if g.sys_prompt != ""
+        list.push(pairs, ("system", json.string(g.sys_prompt)))
+    if list.len(g.images) > 0
+        list.push(pairs, ("images", strings_json(g.images)))
+    if g.raw
+        list.push(pairs, ("raw", json.bool(true)))
+    if list.len(g.context) > 0
+        list.push(pairs, ("context", json.array(list.map(g.context, n => json.int(n)))))
+    list.append(pairs, shared_pairs(g.format, g.options, g.keep_alive))
+    Ok(json.object(pairs))
 
 // A `/api/chat` request: a conversation, templated by the server.
 pub struct OllChat
@@ -352,7 +454,8 @@ pub struct OllChat
 //     // : llama3
 // ```
 pub fn chat(model: Str, c: PromptConvo) -> OllChat []
-    todo("ollama-nv.ollgen.chat")
+    OllChat { model: model, convo: c, images: [], tools: [], format: OllFormatText,
+              options: options(), keep_alive: OllKeepDefault }
 
 // The same chat request with options.
 //
@@ -368,7 +471,8 @@ pub fn chat(model: Str, c: PromptConvo) -> OllChat []
 //     // : 4096
 // ```
 pub fn chat_with_options(c: OllChat, o: OllOptions) -> OllChat []
-    todo("ollama-nv.ollgen.chat_with_options")
+    OllChat { model: c.model, convo: c.convo, images: c.images, tools: c.tools,
+              format: c.format, options: o, keep_alive: c.keep_alive }
 
 // The same chat request offering tools.
 //
@@ -385,7 +489,61 @@ pub fn chat_with_options(c: OllChat, o: OllOptions) -> OllChat []
 //     // : 1
 // ```
 pub fn chat_with_tools(c: OllChat, tools: [JsonValueH]) -> OllChat []
-    todo("ollama-nv.ollgen.chat_with_tools")
+    OllChat { model: c.model, convo: c.convo, images: c.images, tools: tools,
+              format: c.format, options: c.options, keep_alive: c.keep_alive }
+
+// What an assistant message that is a tool call says to the server.
+fn call_message(m: PromptMessage) -> JsonValueH
+    var args = json.object([])
+    match json.parse(m.text)
+        Some(v) =>
+            args = v
+        None    => 0
+    let call = json.object([("function", json.object([("name", json.string(m.name)),
+                                                      ("arguments", args)]))])
+    json.object([("role", json.string("assistant")), ("content", json.string("")),
+                 ("tool_calls", json.array([call]))])
+
+// One message of a conversation as the server's chat message.
+fn message_json(m: PromptMessage) -> JsonValueH
+    if m.role == PromptAssistant and m.call_id != "" and m.name != ""
+        return call_message(m)
+    var pairs: [(Str, JsonValueH)] = [("role", json.string(promptmsg.role_name(m.role))),
+                                      ("content", json.string(m.text))]
+    if m.role == PromptTool and m.name != ""
+        list.push(pairs, ("tool_name", json.string(m.name)))
+    json.object(pairs)
+
+// The index of the last user message, or -1.
+fn last_user(ms: [PromptMessage]) -> Int
+    var at = -1
+    for i in 0..list.len(ms)
+        if ms[i].role == PromptUser
+            at = i
+    at
+
+// The messages array of a chat body, with the images on the last user
+// turn.
+fn messages_json(c: OllChat) -> Result<JsonValueH, OllFault>
+    let ms = c.convo.messages
+    let target = last_user(ms)
+    if list.len(c.images) > 0 and target < 0
+        return Err(OllBadRequest("images need a user message to attach to"))
+    var out: [JsonValueH] = []
+    for i in 0..list.len(ms)
+        var item = message_json(ms[i])
+        if i == target and list.len(c.images) > 0
+            item = with_images(item, c.images)
+        list.push(out, item)
+    Ok(json.array(out))
+
+// A message object with an `images` member added.
+fn with_images(item: JsonValueH, images: [Str]) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = []
+    for key in json.keys(item)
+        list.push(pairs, (key, json.get(item, key) ?? json.null()))
+    list.push(pairs, ("images", strings_json(images)))
+    json.object(pairs)
 
 // The `/api/chat` body.
 //
@@ -398,7 +556,16 @@ pub fn chat_with_tools(c: OllChat, tools: [JsonValueH]) -> OllChat []
 //         Err(_) => false
 // ```
 pub fn encode_chat(c: OllChat, stream: Bool) -> Result<JsonValueH, OllFault> []
-    todo("ollama-nv.ollgen.encode_chat")
+    if not ollmodel.is_reference(c.model)
+        return Err(OllBadModelName(c.model))
+    let messages = messages_json(c)!
+    var pairs: [(Str, JsonValueH)] = [("model", json.string(c.model)),
+                                      ("messages", messages),
+                                      ("stream", json.bool(stream))]
+    if list.len(c.tools) > 0
+        list.push(pairs, ("tools", json.array(c.tools)))
+    list.append(pairs, shared_pairs(c.format, c.options, c.keep_alive))
+    Ok(json.object(pairs))
 
 // Why a reply stopped.
 pub enum OllDone
@@ -426,7 +593,12 @@ pub enum OllDone
 //     // : false
 // ```
 pub fn is_complete(d: OllDone) -> Bool []
-    todo("ollama-nv.ollgen.is_complete")
+    match d
+        OllDoneStop     => true
+        OllDoneLoad     => true
+        OllDoneUnload   => true
+        OllDoneLength   => false
+        OllDoneOther(_) => false
 
 // What one call cost, in nanoseconds and tokens.
 //
@@ -456,7 +628,15 @@ pub struct OllTimings
 //     // : 0
 // ```
 pub fn no_timings() -> OllTimings []
-    todo("ollama-nv.ollgen.no_timings")
+    OllTimings { total_duration_ns: 0, load_duration_ns: 0, prompt_eval_count: 0,
+                 prompt_eval_duration_ns: 0, eval_count: 0, eval_duration_ns: 0 }
+
+// Tokens over nanoseconds as tokens per second, zero when either is not
+// positive.
+fn per_second(count: Int, ns: Int) -> Float
+    if count <= 0 or ns <= 0
+        return 0.0
+    count as Float * 1000000000.0 / ns as Float
 
 // Decode tokens per second.
 //
@@ -470,7 +650,7 @@ pub fn no_timings() -> OllTimings []
 //     println("${ollgen.eval_rate(ollgen.no_timings())}")
 // ```
 pub fn eval_rate(t: OllTimings) -> Float []
-    todo("ollama-nv.ollgen.eval_rate")
+    per_second(t.eval_count, t.eval_duration_ns)
 
 // Prefill tokens per second.
 //
@@ -485,7 +665,7 @@ pub fn eval_rate(t: OllTimings) -> Float []
 //     println("${ollgen.prompt_rate(ollgen.no_timings())}")
 // ```
 pub fn prompt_rate(t: OllTimings) -> Float []
-    todo("ollama-nv.ollgen.prompt_rate")
+    per_second(t.prompt_eval_count, t.prompt_eval_duration_ns)
 
 // One reply, buffered or accumulated from a stream.
 pub struct OllReply
@@ -517,7 +697,53 @@ pub struct OllReply
 //     // :
 // ```
 pub fn empty_reply() -> OllReply []
-    todo("ollama-nv.ollgen.empty_reply")
+    OllReply { model: "", created_at: "", text: "", done: OllDoneStop, tool_calls: [],
+               context: [], timings: no_timings() }
+
+// The reason a reply stopped, from the server's spelling.
+fn done_of(reason: Str) -> OllDone
+    match reason
+        ""       => OllDoneStop
+        "stop"   => OllDoneStop
+        "length" => OllDoneLength
+        "load"   => OllDoneLoad
+        "unload" => OllDoneUnload
+        _        => OllDoneOther(reason)
+
+// The timing members of an object, zero where it names none.
+fn timings_of(v: JsonValueH) -> OllTimings
+    OllTimings { total_duration_ns: json.get_int(v, "total_duration") ?? 0,
+                 load_duration_ns: json.get_int(v, "load_duration") ?? 0,
+                 prompt_eval_count: json.get_int(v, "prompt_eval_count") ?? 0,
+                 prompt_eval_duration_ns: json.get_int(v, "prompt_eval_duration") ?? 0,
+                 eval_count: json.get_int(v, "eval_count") ?? 0,
+                 eval_duration_ns: json.get_int(v, "eval_duration") ?? 0 }
+
+// The integers of a JSON array under a key, or none.
+fn ints_of(v: JsonValueH, key: Str) -> [Int]
+    var out: [Int] = []
+    for item in json.get_list(v, key) ?? []
+        match json.to_int(item)
+            Some(n) => list.push(out, n)
+            None    => 0
+    out
+
+// The generated text of an object: the `response` of `/api/generate`, or
+// the assistant `message`'s content of `/api/chat`.
+fn text_in(v: JsonValueH) -> Str
+    match json.get_str(v, "response")
+        Some(t) =>
+            return t
+        None    => 0
+    match json.get(v, "message")
+        Some(m) => json.get_str(m, "content") ?? ""
+        None    => ""
+
+// The tool calls of an object's assistant `message`.
+fn calls_in(v: JsonValueH) -> [JsonValueH]
+    match json.get(v, "message")
+        Some(m) => json.get_list(m, "tool_calls") ?? []
+        None    => []
 
 // A buffered `/api/generate` or `/api/chat` body as a reply.
 //
@@ -530,7 +756,19 @@ pub fn empty_reply() -> OllReply []
 //         Err(_) => false
 // ```
 pub fn decode_reply(body: Str) -> Result<OllReply, OllFault> []
-    todo("ollama-nv.ollgen.decode_reply")
+    let v = ollnd.parse(body)!
+    match ollnd.error_of(body)
+        Some(f) =>
+            return Err(f)
+        None    => 0
+    if not (json.get_bool(v, "done") ?? false)
+        return Err(OllMalformedReply("done: true"))
+    Ok(OllReply { model: json.get_str(v, "model") ?? "",
+                  created_at: json.get_str(v, "created_at") ?? "",
+                  text: text_in(v),
+                  done: done_of(json.get_str(v, "done_reason") ?? ""),
+                  tool_calls: calls_in(v), context: ints_of(v, "context"),
+                  timings: timings_of(v) })
 
 // One streamed object as what it said.
 //
@@ -546,7 +784,17 @@ pub fn decode_reply(body: Str) -> Result<OllReply, OllFault> []
 //         Err(_) => false
 // ```
 pub fn chunk_of(line: Str) -> Result<OllChunk, OllFault> []
-    todo("ollama-nv.ollgen.chunk_of")
+    match ollnd.error_of(line)
+        Some(f) =>
+            return Err(f)
+        None    => 0
+    let v = ollnd.parse(line)!
+    let finished = json.get_bool(v, "done") ?? false
+    var reason = OllDoneStop
+    if finished
+        reason = done_of(json.get_str(v, "done_reason") ?? "")
+    Ok(OllChunk { delta: text_in(v), done: finished, done_reason: reason,
+                  timings: timings_of(v), context: ints_of(v, "context") })
 
 // One object of a streamed reply.
 pub struct OllChunk
@@ -569,6 +817,9 @@ pub struct OllStream
     done: OllDone
     timings: OllTimings
     context: [Int]
+    // How many objects have been folded in, which is what
+    // `OllStreamTruncated` reports when the stream stops short.
+    objects_seen: Int
 
 // An empty accumulator.
 //
@@ -580,7 +831,8 @@ pub struct OllStream
 //     // : false
 // ```
 pub fn stream() -> OllStream []
-    todo("ollama-nv.ollgen.stream")
+    OllStream { model: "", text: "", finished: false, done: OllDoneStop,
+                timings: no_timings(), context: [], objects_seen: 0 }
 
 // Fold one chunk into the accumulator.
 //
@@ -591,7 +843,12 @@ pub fn stream() -> OllStream []
 //     ollgen.apply(s, c)
 // ```
 pub fn apply(s: OllStream, c: OllChunk) -> OllStream []
-    todo("ollama-nv.ollgen.apply")
+    if c.done
+        return OllStream { model: s.model, text: s.text + c.delta, finished: true,
+                           done: c.done_reason, timings: c.timings, context: c.context,
+                           objects_seen: s.objects_seen + 1 }
+    OllStream { model: s.model, text: s.text + c.delta, finished: s.finished, done: s.done,
+                timings: s.timings, context: s.context, objects_seen: s.objects_seen + 1 }
 
 // The reply as it stands, whether or not the stream finished.
 //
@@ -606,7 +863,8 @@ pub fn apply(s: OllStream, c: OllChunk) -> OllStream []
 //     // :
 // ```
 pub fn partial(s: OllStream) -> OllReply []
-    todo("ollama-nv.ollgen.partial")
+    OllReply { model: s.model, created_at: "", text: s.text, done: s.done, tool_calls: [],
+               context: s.context, timings: s.timings }
 
 // The finished reply, or a refusal.
 //
@@ -626,7 +884,9 @@ pub fn partial(s: OllStream) -> OllReply []
 //     // : truncated
 // ```
 pub fn finish(s: OllStream) -> Result<OllReply, OllFault> []
-    todo("ollama-nv.ollgen.finish")
+    if not s.finished
+        return Err(OllStreamTruncated(s.objects_seen))
+    Ok(partial(s))
 
 // Whether a request can be sent as written.
 //
@@ -658,7 +918,39 @@ pub fn finish(s: OllStream) -> Result<OllReply, OllFault> []
 //         Err(_) => false
 // ```
 pub fn check(g: OllGenerate, limit: Int) -> Result<Int, OllFault> []
-    todo("ollama-nv.ollgen.check")
+    if not ollmodel.is_reference(g.model)
+        return Err(OllBadModelName(g.model))
+    if limit > 0 and g.options.num_ctx > limit
+        return Err(OllBadRequest("num_ctx ${g.options.num_ctx} is above the model's context length ${limit}, and the server would not honour it"))
+    if g.raw and g.sys_prompt != ""
+        return Err(OllBadRequest("a raw request is not templated, so it has no place for a system prompt"))
+    Ok(g.options.num_ctx)
+
+// One tool call of the server's reply as llm-client-nv's.
+fn call_of(v: JsonValueH, at: Int) -> LlmcToolCall
+    let f = json.get(v, "function") ?? json.object([])
+    var arguments = "{}"
+    match json.get(f, "arguments")
+        Some(a) =>
+            match json.to_str(a)
+                Some(text) =>
+                    arguments = text
+                None       =>
+                    arguments = json.stringify(a)
+        None    => 0
+    LlmcToolCall { id: json.get_str(v, "id") ?? "call_${at}",
+                   name: json.get_str(f, "name") ?? "", arguments: arguments }
+
+// The stop reason llm-client-nv spells for a reply.
+fn stop_of(r: OllReply) -> LlmcStop
+    match r.done
+        OllDoneLength   => LlmcStopMaxTokens
+        OllDoneOther(w) => LlmcStopOther(w)
+        _               =>
+            if list.len(r.tool_calls) > 0
+                LlmcStopToolUse
+            else
+                LlmcStopEnd
 
 // The reply's tool calls in llm-client-nv's vocabulary.
 //
@@ -675,7 +967,10 @@ pub fn check(g: OllGenerate, limit: Int) -> Result<Int, OllFault> []
 //     list.len(ollgen.to_llmc_calls(r))
 // ```
 pub fn to_llmc_calls(r: OllReply) -> [LlmcToolCall] []
-    todo("ollama-nv.ollgen.to_llmc_calls")
+    var out: [LlmcToolCall] = []
+    for i in 0..list.len(r.tool_calls)
+        list.push(out, call_of(r.tool_calls[i], i))
+    out
 
 // The reply as llm-client-nv's, for a program that holds both.
 //
@@ -691,4 +986,8 @@ pub fn to_llmc_calls(r: OllReply) -> [LlmcToolCall] []
 //     ollgen.to_llmc_reply(r).text
 // ```
 pub fn to_llmc_reply(r: OllReply) -> LlmcReply []
-    todo("ollama-nv.ollgen.to_llmc_reply")
+    LlmcReply { stop: stop_of(r), text: r.text, tool_calls: to_llmc_calls(r),
+                usage: LlmcUsage { input_tokens: r.timings.prompt_eval_count,
+                                   output_tokens: r.timings.eval_count,
+                                   cached_input_tokens: 0, reasoning_tokens: 0 },
+                model: r.model, id: "" }

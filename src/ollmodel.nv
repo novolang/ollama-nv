@@ -1,7 +1,5 @@
 // ollmodel.nv — a model reference, and the Modelfile that makes one.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[]` throughout.
 //
 // A MODEL NAME HERE IS A REGISTRY REFERENCE AND NOT A STRING.
@@ -20,7 +18,14 @@
 
 use std.json
 use std.list
+use std.str
 use ollfault
+
+// The registry a bare reference means.
+const OLL_DEFAULT_HOST = "registry.ollama.ai"
+
+// The namespace a bare reference means.
+const OLL_DEFAULT_NAMESPACE = "library"
 
 // The default address `ollama serve` listens on.
 pub const OLL_DEFAULT_BASE_URL = "http://127.0.0.1:11434"
@@ -41,6 +46,23 @@ pub struct OllModelName
     // records.
     tag: Str
 
+// Whether a byte may appear in a part of a reference: a letter, a
+// digit, a dot, a dash or an underscore, and a colon where the part is
+// a host and its port.
+fn is_part_byte(b: Int, allow_colon: Bool) -> Bool
+    b >= 48 and b <= 57 or b >= 65 and b <= 90 or b >= 97 and b <= 122
+        or b == 46 or b == 45 or b == 95 or allow_colon and b == 58
+
+// Whether a part is non-empty and made of reference bytes only.
+fn is_part(text: Str, allow_colon: Bool) -> Bool
+    let n = str.len(text)
+    if n == 0
+        return false
+    for i in 0..n
+        if not is_part_byte(str.byte_at_or(text, i, 0), allow_colon)
+            return false
+    true
+
 // Parse a model reference.
 //
 // ```novo
@@ -53,7 +75,28 @@ pub struct OllModelName
 //     // : latest
 // ```
 pub fn name_of(reference: Str) -> Result<OllModelName, OllFault> []
-    todo("ollama-nv.ollmodel.name_of")
+    let parts = str.split(reference, "/")
+    let count = list.len(parts)
+    if count > 3
+        return Err(OllBadModelName(reference))
+    let tail = str.split(parts[count - 1], ":")
+    if list.len(tail) > 2
+        return Err(OllBadModelName(reference))
+    let model = tail[0]
+    var tag = OLL_DEFAULT_TAG
+    if list.len(tail) == 2
+        tag = tail[1]
+    var host = OLL_DEFAULT_HOST
+    if count == 3
+        host = parts[0]
+    var namespace = OLL_DEFAULT_NAMESPACE
+    if count >= 2
+        namespace = parts[count - 2]
+    if not is_part(model, false) or not is_part(tag, false) or not is_part(namespace, false)
+        return Err(OllBadModelName(reference))
+    if not is_part(host, true)
+        return Err(OllBadModelName(reference))
+    Ok(OllModelName { host: host, namespace: namespace, model: model, tag: tag })
 
 // The reference as the server spells it, with every default filled in.
 //
@@ -70,7 +113,7 @@ pub fn name_of(reference: Str) -> Result<OllModelName, OllFault> []
 //     // : registry.ollama.ai/library/llama3:latest
 // ```
 pub fn canonical(n: OllModelName) -> Str []
-    todo("ollama-nv.ollmodel.canonical")
+    "${n.host}/${n.namespace}/${n.model}:${n.tag}"
 
 // The shortest reference that still names this model.
 //
@@ -86,7 +129,14 @@ pub fn canonical(n: OllModelName) -> Str []
 //     // : llama3
 // ```
 pub fn short(n: OllModelName) -> Str []
-    todo("ollama-nv.ollmodel.short")
+    var out = n.model
+    if n.host != OLL_DEFAULT_HOST
+        out = "${n.host}/${n.namespace}/${n.model}"
+    elif n.namespace != OLL_DEFAULT_NAMESPACE
+        out = "${n.namespace}/${n.model}"
+    if n.tag != OLL_DEFAULT_TAG
+        out = "${out}:${n.tag}"
+    out
 
 // Whether a reference is one this package will send.
 //
@@ -98,7 +148,9 @@ pub fn short(n: OllModelName) -> Str []
 //     // : true
 // ```
 pub fn is_reference(reference: Str) -> Bool []
-    todo("ollama-nv.ollmodel.is_reference")
+    match name_of(reference)
+        Ok(_)  => true
+        Err(_) => false
 
 // One model, as `/api/tags` lists it.
 pub struct OllTag
@@ -128,6 +180,29 @@ pub struct OllDetails
     // `OllModelLoadFailed` is coming.
     quantization_level: Str
 
+// The text members of a JSON array under a key, or none.
+fn strings_of(v: JsonValueH, key: Str) -> [Str]
+    var out: [Str] = []
+    for item in json.get_list(v, key) ?? []
+        match json.to_str(item)
+            Some(text) => list.push(out, text)
+            None       => 0
+    out
+
+// The parsed document behind a reply body, when it is a JSON object.
+fn object_of(body: Str, what: Str) -> Result<JsonValueH, OllFault>
+    match json.parse(body)
+        None    => Err(OllMalformedReply(what))
+        Some(v) =>
+            if json.type_of(v) == "object"
+                Ok(v)
+            else
+                Err(OllMalformedReply(what))
+
+// The members of a JSON object under a key, or none.
+fn members_of(v: JsonValueH, key: Str) -> JsonValueH
+    json.get(v, key) ?? json.object([])
+
 // The details a `/api/tags` or `/api/show` object carries.
 //
 // ```novo
@@ -139,7 +214,11 @@ pub struct OllDetails
 //     // :
 // ```
 pub fn details_of(v: JsonValueH) -> OllDetails []
-    todo("ollama-nv.ollmodel.details_of")
+    OllDetails { format: json.get_str(v, "format") ?? "",
+                 family: json.get_str(v, "family") ?? "",
+                 families: strings_of(v, "families"),
+                 parameter_size: json.get_str(v, "parameter_size") ?? "",
+                 quantization_level: json.get_str(v, "quantization_level") ?? "" }
 
 // One entry of a `/api/tags` list.
 //
@@ -152,7 +231,11 @@ pub fn details_of(v: JsonValueH) -> OllDetails []
 //     // :
 // ```
 pub fn tag_of(v: JsonValueH) -> OllTag []
-    todo("ollama-nv.ollmodel.tag_of")
+    OllTag { name: json.get_str(v, "name") ?? "",
+             digest: json.get_str(v, "digest") ?? "",
+             size_bytes: json.get_int(v, "size") ?? 0,
+             modified_at: json.get_str(v, "modified_at") ?? "",
+             details: details_of(members_of(v, "details")) }
 
 // A whole `/api/tags` body.
 //
@@ -166,7 +249,10 @@ pub fn tag_of(v: JsonValueH) -> OllTag []
 //     // : 0
 // ```
 pub fn decode_tags(body: Str) -> Result<[OllTag], OllFault> []
-    todo("ollama-nv.ollmodel.decode_tags")
+    let doc = object_of(body, "JSON object")!
+    match json.get_list(doc, "models")
+        None     => Err(OllMalformedReply("models list"))
+        Some(ms) => Ok(list.map(ms, m => tag_of(m)))
 
 // A model currently resident in memory, as `/api/ps` lists it.
 //
@@ -185,6 +271,14 @@ pub struct OllResident
     // RFC 3339.  When this model will be unloaded if nothing uses it.
     expires_at: Str
 
+// One entry of a `/api/ps` list.
+fn resident_of(v: JsonValueH) -> OllResident
+    OllResident { name: json.get_str(v, "name") ?? "",
+                  digest: json.get_str(v, "digest") ?? "",
+                  size_bytes: json.get_int(v, "size") ?? 0,
+                  size_vram_bytes: json.get_int(v, "size_vram") ?? 0,
+                  expires_at: json.get_str(v, "expires_at") ?? "" }
+
 // A whole `/api/ps` body.
 //
 // ```novo
@@ -197,7 +291,10 @@ pub struct OllResident
 //     // : 0
 // ```
 pub fn decode_ps(body: Str) -> Result<[OllResident], OllFault> []
-    todo("ollama-nv.ollmodel.decode_ps")
+    let doc = object_of(body, "JSON object")!
+    match json.get_list(doc, "models")
+        None     => Err(OllMalformedReply("models list"))
+        Some(ms) => Ok(list.map(ms, m => resident_of(m)))
 
 // Whether a resident model is running on the GPU at all.
 //
@@ -212,7 +309,7 @@ pub fn decode_ps(body: Str) -> Result<[OllResident], OllFault> []
 //     ollmodel.is_on_gpu(r)
 // ```
 pub fn is_on_gpu(r: OllResident) -> Bool []
-    todo("ollama-nv.ollmodel.is_on_gpu")
+    r.size_vram_bytes > 0
 
 // What `/api/show` answers about one model.
 pub struct OllShow
@@ -250,7 +347,13 @@ pub struct OllShow
 //     // : 0
 // ```
 pub fn decode_show(body: Str) -> Result<OllShow, OllFault> []
-    todo("ollama-nv.ollmodel.decode_show")
+    let doc = object_of(body, "JSON object")!
+    Ok(OllShow { modelfile: json.get_str(doc, "modelfile") ?? "",
+                 parameters: json.get_str(doc, "parameters") ?? "",
+                 template: json.get_str(doc, "template") ?? "",
+                 details: details_of(members_of(doc, "details")),
+                 model_info: members_of(doc, "model_info"),
+                 capabilities: strings_of(doc, "capabilities") })
 
 // Whether a model reports a named capability.
 //
@@ -265,7 +368,7 @@ pub fn decode_show(body: Str) -> Result<OllShow, OllFault> []
 //     ollmodel.can(s, "tools")
 // ```
 pub fn can(s: OllShow, capability: Str) -> Bool []
-    todo("ollama-nv.ollmodel.can")
+    list.contains(s.capabilities, capability)
 
 // The context length the model was built with, or -1.
 //
@@ -282,7 +385,13 @@ pub fn can(s: OllShow, capability: Str) -> Bool []
 //     ollmodel.context_length(s)
 // ```
 pub fn context_length(s: OllShow) -> Int []
-    todo("ollama-nv.ollmodel.context_length")
+    for key in json.keys(s.model_info)
+        if str.ends_with(key, ".context_length")
+            match json.get_int(s.model_info, key)
+                Some(n) =>
+                    return n
+                None    => 0
+    -1
 
 // One instruction of a Modelfile.
 pub enum OllInstruction
@@ -310,6 +419,115 @@ pub enum OllInstruction
 pub struct OllModelfile
     instructions: [OllInstruction]
 
+// A line cut at its first run of whitespace.
+struct Cut
+    head: Str
+    tail: Str
+
+// The first word of a trimmed line and the trimmed rest.
+fn cut_word(line: Str) -> Cut
+    let text = str.trim(line)
+    let n = str.len(text)
+    var i = 0
+    while i < n
+        let b = str.byte_at_or(text, i, 0)
+        if b == 32 or b == 9
+            return Cut { head: str.slice(text, 0, i), tail: str.trim(str.slice(text, i, n)) }
+        i = i + 1
+    Cut { head: text, tail: "" }
+
+// A value with one pair of surrounding double quotes removed.
+fn unquoted(text: Str) -> Str
+    let n = str.len(text)
+    if n >= 2 and str.starts_with(text, "\"") and str.ends_with(text, "\"")
+        return str.slice(text, 1, n - 1)
+    text
+
+// Where the triple quotes that close a value begin, at or after `from`,
+// or -1.  A run of more than three quotes closes at its last three, so a
+// value may end in a quote of its own.
+fn close_at(text: Str, from: Int) -> Int
+    match str.index_from(text, "\"\"\"", from)
+        None    => -1
+        Some(j) =>
+            var at = j
+            while str.byte_at_or(text, at + 3, 0) == 34
+                at = at + 1
+            at
+
+// A value read from a line and the lines after it: plain text, or text
+// between triple quotes that may run over several lines.  `used` is how
+// many lines past the first it took, or -1 when the quotes never close.
+struct Value
+    text: Str
+    used: Int
+
+// The value that starts in `rest`, the remainder of the instruction's
+// first line, with `lines` and `at` locating the line after it.
+fn value_at(rest: Str, lines: [Str], at: Int) -> Value
+    if not str.starts_with(rest, "\"\"\"")
+        return Value { text: unquoted(rest), used: 0 }
+    let body = str.slice(rest, 3, str.len(rest))
+    let first = close_at(body, 0)
+    if first >= 0
+        return Value { text: str.slice(body, 0, first), used: 0 }
+    var parts: [Str] = [body]
+    var k = at
+    while k < list.len(lines)
+        let line = lines[k]
+        let j = close_at(line, 0)
+        if j >= 0
+            list.push(parts, str.slice(line, 0, j))
+            return Value { text: str.join(parts, "\n"), used: k - at + 1 }
+        list.push(parts, line)
+        k = k + 1
+    Value { text: "", used: -1 }
+
+// The instruction a line keyword and its argument make, or the refusal.
+fn instruction_at(kw: Str, rest: Str, line: Int, lines: [Str],
+                  at: Int) -> Result<OllParsed, OllFault>
+    let low = str.lower(kw)
+    if rest == ""
+        return Err(OllBadModelfile(line, "${low} needs an argument"))
+    if low == "from"
+        return Ok(OllParsed { item: OllFrom(rest), used: 0 })
+    if low == "adapter"
+        return Ok(OllParsed { item: OllAdapter(rest), used: 0 })
+    if low == "parameter"
+        let pair = cut_word(rest)
+        if pair.tail == ""
+            return Err(OllBadModelfile(line, "parameter needs a name and a value"))
+        return Ok(OllParsed { item: OllParameter(pair.head, unquoted(pair.tail)), used: 0 })
+    if low == "message"
+        let pair = cut_word(rest)
+        if pair.tail == ""
+            return Err(OllBadModelfile(line, "message needs a role and a text"))
+        let v = value_at(pair.tail, lines, at)
+        if v.used < 0
+            return Err(OllBadModelfile(line, "the triple quotes are never closed"))
+        return Ok(OllParsed { item: OllMessage(pair.head, v.text), used: v.used })
+    if low == "template" or low == "system" or low == "license"
+        let v = value_at(rest, lines, at)
+        if v.used < 0
+            return Err(OllBadModelfile(line, "the triple quotes are never closed"))
+        if low == "template"
+            return Ok(OllParsed { item: OllTemplate(v.text), used: v.used })
+        if low == "system"
+            return Ok(OllParsed { item: OllSystem(v.text), used: v.used })
+        return Ok(OllParsed { item: OllLicense(v.text), used: v.used })
+    Err(OllBadModelfile(line, "${low} is not a Modelfile instruction"))
+
+// An instruction and how many further lines it consumed.
+struct OllParsed
+    item: OllInstruction
+    used: Int
+
+// Whether an instruction is FROM.
+fn is_from(i: OllInstruction) -> Bool
+    match i
+        OllFrom(_) => true
+        _          => false
+
 // Parse a Modelfile.
 //
 // `OllBadModelfile` names the LINE, because a Modelfile is written by
@@ -326,7 +544,22 @@ pub struct OllModelfile
 //     // : 1
 // ```
 pub fn modelfile_of(text: Str) -> Result<OllModelfile, OllFault> []
-    todo("ollama-nv.ollmodel.modelfile_of")
+    let lines = str.split(text, "\n")
+    var out: [OllInstruction] = []
+    var i = 0
+    while i < list.len(lines)
+        let trimmed = str.trim(lines[i])
+        if trimmed != "" and not str.starts_with(trimmed, "#")
+            let pair = cut_word(trimmed)
+            let parsed = instruction_at(pair.head, pair.tail, i + 1, lines, i + 1)!
+            if list.len(out) == 0 and not is_from(parsed.item)
+                return Err(OllBadModelfile(i + 1, "the first instruction must be FROM"))
+            list.push(out, parsed.item)
+            i = i + parsed.used
+        i = i + 1
+    if list.len(out) == 0
+        return Err(OllBadModelfile(1, "the Modelfile has no FROM"))
+    Ok(OllModelfile { instructions: out })
 
 // A Modelfile from a base model and nothing else.
 //
@@ -338,7 +571,7 @@ pub fn modelfile_of(text: Str) -> Result<OllModelfile, OllFault> []
 //     // : 1
 // ```
 pub fn from(source: Str) -> OllModelfile []
-    todo("ollama-nv.ollmodel.from")
+    OllModelfile { instructions: [OllFrom(source)] }
 
 // The same Modelfile with one more instruction.
 //
@@ -352,7 +585,64 @@ pub fn from(source: Str) -> OllModelfile []
 //     // : 2
 // ```
 pub fn with_instruction(m: OllModelfile, i: OllInstruction) -> OllModelfile []
-    todo("ollama-nv.ollmodel.with_instruction")
+    var xs = list.clone(m.instructions)
+    list.push(xs, i)
+    OllModelfile { instructions: xs }
+
+// A value as it is written after its keyword: bare when reading it
+// back gives the same text, between triple quotes otherwise.
+fn written(text: Str) -> Str
+    if text == "" or str.contains(text, "\n") or text != str.trim(text)
+        or str.starts_with(text, "\"")
+        return "\"\"\"${text}\"\"\""
+    text
+
+// One instruction as a line of Modelfile, or the refusal.
+fn line_of(i: OllInstruction, at: Int) -> Result<Str, OllFault>
+    match i
+        OllFrom(source)        => keyed("FROM", source, at)
+        OllAdapter(path)       => keyed("ADAPTER", path, at)
+        OllTemplate(text)      => block("TEMPLATE", text, at)
+        OllSystem(text)        => block("SYSTEM", text, at)
+        OllLicense(text)       => block("LICENSE", text, at)
+        OllParameter(name, v)  => parameter_line(name, v, at)
+        OllMessage(role, text) => message_line(role, text, at)
+
+// A keyword and a one-line argument.
+fn keyed(kw: Str, arg: Str, at: Int) -> Result<Str, OllFault>
+    if arg == "" or str.contains(arg, "\n")
+        return Err(OllBadModelfile(at, "${kw} needs a one-line argument"))
+    Ok("${kw} ${arg}")
+
+// A keyword and a text that may run over several lines.
+fn block(kw: Str, text: Str, at: Int) -> Result<Str, OllFault>
+    if str.contains(text, "\"\"\"")
+        return Err(OllBadModelfile(at, "${kw} holds triple quotes, which cannot be quoted"))
+    Ok("${kw} ${written(text)}")
+
+// A `PARAMETER` line.
+fn parameter_line(name: Str, value: Str, at: Int) -> Result<Str, OllFault>
+    if name == "" or value == "" or str.contains(name, " ")
+        return Err(OllBadModelfile(at, "parameter needs a name and a value"))
+    if str.contains(value, "\n") or str.contains(value, "\"")
+        return Err(OllBadModelfile(at, "a parameter value is one line without quotes"))
+    if name == "stop" or str.contains(value, " ")
+        return Ok("PARAMETER ${name} \"${value}\"")
+    Ok("PARAMETER ${name} ${value}")
+
+// A `MESSAGE` line.
+fn message_line(role: Str, text: Str, at: Int) -> Result<Str, OllFault>
+    if role == "" or str.contains(role, " ") or text == ""
+        return Err(OllBadModelfile(at, "message needs a role and a text"))
+    if str.contains(text, "\"\"\"")
+        return Err(OllBadModelfile(at, "MESSAGE holds triple quotes, which cannot be quoted"))
+    Ok("MESSAGE ${role} ${written(text)}")
+
+// Whether a Modelfile begins with FROM.
+fn has_from(m: OllModelfile) -> Bool
+    match list.first(m.instructions)
+        Some(i) => is_from(i)
+        None    => false
 
 // The Modelfile as text the server will accept.
 //
@@ -371,7 +661,15 @@ pub fn with_instruction(m: OllModelfile, i: OllInstruction) -> OllModelfile []
 //     // : FROM llama3
 // ```
 pub fn render(m: OllModelfile) -> Result<Str, OllFault> []
-    todo("ollama-nv.ollmodel.render")
+    if not has_from(m)
+        return Err(OllBadModelfile(1, "the Modelfile has no FROM"))
+    var out: [Str] = []
+    var at = 1
+    for i in m.instructions
+        let text = line_of(i, at)!
+        list.push(out, text)
+        at = at + 1
+    Ok(str.join(out, "\n"))
 
 // The base model a Modelfile builds on, or empty.
 //
@@ -383,4 +681,9 @@ pub fn render(m: OllModelfile) -> Result<Str, OllFault> []
 //     // : llama3
 // ```
 pub fn base_of(m: OllModelfile) -> Str []
-    todo("ollama-nv.ollmodel.base_of")
+    for i in m.instructions
+        match i
+            OllFrom(source) =>
+                return source
+            _               => 0
+    ""

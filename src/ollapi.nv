@@ -1,8 +1,6 @@
 // ollapi.nv — the client, and the only module in this package that
 // reaches a server.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // EVERY CALL HERE IS EFFECT-POLYMORPHIC OVER llm-client-nv's
 // `LlmcTransport[e]`, so a call costs exactly what the caller's
 // transport costs — `[net]` over TLS through a tunnel, `[io, net,
@@ -24,6 +22,12 @@
 // proxy is the same value with a different origin and whatever headers
 // the proxy wants, through `llmcreq.with_header`.
 
+use std.bytes
+use std.json
+use std.list
+use std.str
+use llmcfault
+use llmchttp
 use llmcreq
 use ollembed
 use ollfault
@@ -31,6 +35,94 @@ use ollgen
 use ollmodel
 use ollnd
 use ollpull
+
+// The headers every request carries.  No `Authorization`: this API
+// takes none.
+fn json_headers() -> [Str]
+    ["Content-Type: application/json", "Accept: application/json"]
+
+// The bytes of a text.
+fn octets(text: Str) -> [u8]
+    bytes.to_byte_list(bytes.from_str(text))
+
+// The text of some octets.
+fn text_of(bs: [u8]) -> Str
+    var wide: [Int] = []
+    for b in bs
+        list.push(wide, b as Int)
+    bytes.to_str(bytes.from_byte_list(wide))
+
+// Whether a transport message says nothing is listening.
+fn is_refusal(message: Str) -> Bool
+    let low = str.lower(message)
+    str.contains(low, "refused") or str.contains(low, "could not connect")
+        or str.contains(low, "cannot connect") or str.contains(low, "failed to connect")
+
+// A transport's fault as this package's: a refused connection is a
+// server that is not running, and everything else is a transport that
+// failed.
+fn of_transport(f: LlmcFault) -> OllFault
+    match f
+        LlmcTransportFailed(message) =>
+            if is_refusal(message)
+                OllServerNotRunning("the address the transport was built for")
+            else
+                OllTransportFailed(message)
+        LlmcTimedOut(ms)             => OllTransportFailed("no answer after ${ms} ms")
+        LlmcStreamTruncated(n)       => OllTransportFailed("the connection closed after ${n} characters")
+        _                            => OllTransportFailed(f.message())
+
+// Send one request and answer the body of a 2xx reply as text.  A
+// reply of any other status becomes the fault its status and body
+// imply.
+fn exchange<T: LlmcTransport[e]>(t: T, method: Str, path: Str,
+                                 body: Str) -> Result<Str, OllFault> [e]
+    var wire = t
+    match wire.llmc_exchange(method, path, json_headers(), octets(body))
+        Err(f)    => Err(of_transport(f))
+        Ok(reply) =>
+            let text = text_of(reply.body)
+            if reply.status >= 200 and reply.status < 300
+                Ok(text)
+            else
+                Err(ollfault.of_status(reply.status, text))
+
+// Send a JSON body and answer the text of the reply.
+fn post<T: LlmcTransport[e]>(t: T, path: Str, body: JsonValueH) -> Result<Str, OllFault> [e]
+    exchange(t, "POST", path, json.stringify(body))
+
+// Everything left on a connection, for the body of a refusal.
+fn drained<T: LlmcTransport[e]>(t: T) -> Str [e]
+    var wire = t
+    var rest: [u8] = []
+    loop
+        match wire.llmc_read(65536)
+            Err(_)    =>
+                break
+            Ok(chunk) =>
+                if list.len(chunk) == 0
+                    break
+                list.append(rest, chunk)
+    text_of(rest)
+
+// Open a streamed request and answer once the head says 2xx.
+fn open_stream<T: LlmcTransport[e]>(t: T, path: Str, body: JsonValueH) -> Result<Unit, OllFault> [e]
+    var wire = t
+    match wire.llmc_open("POST", path, json_headers(), octets(json.stringify(body)))
+        Err(f)   => Err(of_transport(f))
+        Ok(head) =>
+            if head.status >= 200 and head.status < 300
+                Ok(())
+            else
+                Err(ollfault.of_status(head.status, drained(t)))
+
+// Read a streamed body: the bytes of one read, which are empty once
+// the peer has closed.
+fn read_more<T: LlmcTransport[e]>(t: T) -> Result<[u8], OllFault> [e]
+    var wire = t
+    match wire.llmc_read(65536)
+        Err(f)    => Err(of_transport(f))
+        Ok(chunk) => Ok(chunk)
 
 // An `LlmcProvider` pointed at a local server.
 //
@@ -49,7 +141,7 @@ use ollpull
 //     // : http://127.0.0.1:11434
 // ```
 pub fn local_provider() -> LlmcProvider []
-    todo("ollama-nv.ollapi.local_provider")
+    llmcreq.compatible(OLL_DEFAULT_BASE_URL, "")
 
 // A provider for a server at another origin.
 //
@@ -63,7 +155,7 @@ pub fn local_provider() -> LlmcProvider []
 //     // : http://gpu-box.example:11434
 // ```
 pub fn provider_at(base_url: Str) -> LlmcProvider []
-    todo("ollama-nv.ollapi.provider_at")
+    llmcreq.compatible(base_url, "")
 
 // One buffered `/api/generate`.
 //
@@ -76,7 +168,9 @@ pub fn provider_at(base_url: Str) -> LlmcProvider []
 //     ollapi.generate(t, g)
 // ```
 pub fn generate<T: LlmcTransport[e]>(t: T, g: OllGenerate) -> Result<OllReply, OllFault> [e]
-    todo("ollama-nv.ollapi.generate")
+    let body = ollgen.encode_generate(g, false)!
+    let text = post(t, path_of(OllEndpointGenerate), body)!
+    ollgen.decode_reply(text)
 
 // One buffered `/api/chat`.
 //
@@ -87,7 +181,9 @@ pub fn generate<T: LlmcTransport[e]>(t: T, g: OllGenerate) -> Result<OllReply, O
 //     ollapi.chat(t, c)
 // ```
 pub fn chat<T: LlmcTransport[e]>(t: T, c: OllChat) -> Result<OllReply, OllFault> [e]
-    todo("ollama-nv.ollapi.chat")
+    let body = ollgen.encode_chat(c, false)!
+    let text = post(t, path_of(OllEndpointChat), body)!
+    ollgen.decode_reply(text)
 
 // A streamed reply in progress: the line reader, the accumulator, and
 // the bytes read so far.
@@ -99,6 +195,15 @@ pub struct OllStreamState
     acc: OllStream
     read_bytes: Int
 
+// A fresh streamed-reply state for a model.
+fn stream_state(model: Str) -> OllStreamState
+    let acc = ollgen.stream()
+    OllStreamState { reader: ollnd.reader(),
+                     acc: OllStream { model: model, text: acc.text, finished: acc.finished,
+                                      done: acc.done, timings: acc.timings,
+                                      context: acc.context, objects_seen: acc.objects_seen },
+                     read_bytes: 0 }
+
 // Open a streamed `/api/generate` and answer the state to pump.
 //
 // ```novo ignore
@@ -109,7 +214,9 @@ pub struct OllStreamState
 // ```
 pub fn generate_stream<T: LlmcTransport[e]>(t: T,
                                             g: OllGenerate) -> Result<OllStreamState, OllFault> [e]
-    todo("ollama-nv.ollapi.generate_stream")
+    let body = ollgen.encode_generate(g, true)!
+    open_stream(t, path_of(OllEndpointGenerate), body)!
+    Ok(stream_state(g.model))
 
 // Open a streamed `/api/chat` and answer the state to pump.
 //
@@ -120,7 +227,9 @@ pub fn generate_stream<T: LlmcTransport[e]>(t: T,
 //     ollapi.chat_stream(t, c)
 // ```
 pub fn chat_stream<T: LlmcTransport[e]>(t: T, c: OllChat) -> Result<OllStreamState, OllFault> [e]
-    todo("ollama-nv.ollapi.chat_stream")
+    let body = ollgen.encode_chat(c, true)!
+    open_stream(t, path_of(OllEndpointChat), body)!
+    Ok(stream_state(c.model))
 
 // A stream's state and the chunks one read produced.
 pub struct OllStreamStep
@@ -141,7 +250,35 @@ pub struct OllStreamStep
 // ```
 pub fn stream_next<T: LlmcTransport[e]>(t: T,
                                         s: OllStreamState) -> Result<OllStreamStep, OllFault> [e]
-    todo("ollama-nv.ollapi.stream_next")
+    let chunk = read_more(t)!
+    if list.len(chunk) == 0
+        if s.acc.finished
+            return Ok(OllStreamStep { state: s, chunks: [] })
+        return Err(OllStreamTruncated(s.acc.objects_seen))
+    var acc = s.acc
+    var seen: [OllChunk] = []
+    var step = ollnd.feed(s.reader, chunk)!
+    loop
+        match step.line
+            None    =>
+                break
+            Some(l) =>
+                let c = ollgen.chunk_of(l)!
+                list.push(seen, c)
+                acc = ollgen.apply(acc, c)
+                step = ollnd.take(step.reader)!
+    Ok(OllStreamStep { state: OllStreamState { reader: step.reader, acc: acc,
+                                               read_bytes: s.read_bytes + list.len(chunk) },
+                       chunks: seen })
+
+// Two sets of timings added field by field.
+fn summed(a: OllTimings, b: OllTimings) -> OllTimings
+    OllTimings { total_duration_ns: a.total_duration_ns + b.total_duration_ns,
+                 load_duration_ns: a.load_duration_ns + b.load_duration_ns,
+                 prompt_eval_count: a.prompt_eval_count + b.prompt_eval_count,
+                 prompt_eval_duration_ns: a.prompt_eval_duration_ns + b.prompt_eval_duration_ns,
+                 eval_count: a.eval_count + b.eval_count,
+                 eval_duration_ns: a.eval_duration_ns + b.eval_duration_ns }
 
 // One `/api/embed` or `/api/embeddings`.
 //
@@ -152,7 +289,27 @@ pub fn stream_next<T: LlmcTransport[e]>(t: T,
 //     ollapi.embed(t, r)
 // ```
 pub fn embed<T: LlmcTransport[e]>(t: T, r: OllEmbedRequest) -> Result<OllEmbedding, OllFault> [e]
-    todo("ollama-nv.ollapi.embed")
+    if r.batch
+        let body = ollembed.encode(r)!
+        let text = post(t, path_of(OllEndpointEmbed), body)!
+        return ollembed.decode(text)
+    if list.len(r.inputs) == 0
+        return Err(OllBadRequest("an embedding request needs at least one input"))
+    var rows: [[Float]] = []
+    var timings = ollgen.no_timings()
+    var model = r.model
+    for text in r.inputs
+        let one = OllEmbedRequest { model: r.model, inputs: [text], batch: false,
+                                    truncate: r.truncate, keep_alive: r.keep_alive,
+                                    options: r.options }
+        let body = ollembed.encode(one)!
+        let reply = post(t, path_of(OllEndpointEmbeddings), body)!
+        let got = ollembed.decode(reply)!
+        for row in got.vectors
+            list.push(rows, row[:])
+        timings = summed(timings, got.timings)
+        model = got.model
+    Ok(OllEmbedding { model: model, vectors: rows, timings: timings })
 
 // `/api/tags` — every model on the machine.
 //
@@ -163,7 +320,8 @@ pub fn embed<T: LlmcTransport[e]>(t: T, r: OllEmbedRequest) -> Result<OllEmbeddi
 //     ollapi.tags(t)
 // ```
 pub fn tags<T: LlmcTransport[e]>(t: T) -> Result<[OllTag], OllFault> [e]
-    todo("ollama-nv.ollapi.tags")
+    let text = exchange(t, "GET", path_of(OllEndpointTags), "")!
+    ollmodel.decode_tags(text)
 
 // `/api/show` — one model's Modelfile, template, architecture facts
 // and capabilities.
@@ -175,7 +333,10 @@ pub fn tags<T: LlmcTransport[e]>(t: T) -> Result<[OllTag], OllFault> [e]
 //     ollapi.show(t, model)
 // ```
 pub fn show<T: LlmcTransport[e]>(t: T, model: Str) -> Result<OllShow, OllFault> [e]
-    todo("ollama-nv.ollapi.show")
+    if not ollmodel.is_reference(model)
+        return Err(OllBadModelName(model))
+    let text = post(t, path_of(OllEndpointShow), json.object([("model", json.string(model))]))!
+    ollmodel.decode_show(text)
 
 // `/api/ps` — what is loaded right now, and how much of it is on the
 // GPU.
@@ -190,7 +351,8 @@ pub fn show<T: LlmcTransport[e]>(t: T, model: Str) -> Result<OllShow, OllFault> 
 //     ollapi.ps(t)
 // ```
 pub fn ps<T: LlmcTransport[e]>(t: T) -> Result<[OllResident], OllFault> [e]
-    todo("ollama-nv.ollapi.ps")
+    let text = exchange(t, "GET", path_of(OllEndpointPs), "")!
+    ollmodel.decode_ps(text)
 
 // `/api/version` — the server's version string.
 //
@@ -205,7 +367,13 @@ pub fn ps<T: LlmcTransport[e]>(t: T) -> Result<[OllResident], OllFault> [e]
 //     ollapi.version(t)
 // ```
 pub fn version<T: LlmcTransport[e]>(t: T) -> Result<Str, OllFault> [e]
-    todo("ollama-nv.ollapi.version")
+    let text = exchange(t, "GET", path_of(OllEndpointVersion), "")!
+    match ollnd.parse(text)
+        Err(f) => Err(f)
+        Ok(v)  =>
+            match json.get_str(v, "version")
+                Some(version) => Ok(version)
+                None          => Err(OllMalformedReply("version"))
 
 // `/api/delete` — remove a model from the machine.
 //
@@ -216,7 +384,11 @@ pub fn version<T: LlmcTransport[e]>(t: T) -> Result<Str, OllFault> [e]
 //     ollapi.delete(t, model)
 // ```
 pub fn delete<T: LlmcTransport[e]>(t: T, model: Str) -> Result<Unit, OllFault> [e]
-    todo("ollama-nv.ollapi.delete")
+    if not ollmodel.is_reference(model)
+        return Err(OllBadModelName(model))
+    exchange(t, "DELETE", path_of(OllEndpointDelete),
+             json.stringify(json.object([("model", json.string(model))])))!
+    Ok(())
 
 // `/api/copy` — give an existing model a second name.
 //
@@ -227,7 +399,17 @@ pub fn delete<T: LlmcTransport[e]>(t: T, model: Str) -> Result<Unit, OllFault> [
 //     ollapi.copy(t, src, dst)
 // ```
 pub fn copy<T: LlmcTransport[e]>(t: T, source: Str, destination: Str) -> Result<Unit, OllFault> [e]
-    todo("ollama-nv.ollapi.copy")
+    if not ollmodel.is_reference(source)
+        return Err(OllBadModelName(source))
+    if not ollmodel.is_reference(destination)
+        return Err(OllBadModelName(destination))
+    post(t, path_of(OllEndpointCopy), json.object([("source", json.string(source)),
+                                                   ("destination", json.string(destination))]))!
+    Ok(())
+
+// A pull stream that has read nothing.
+fn fresh_pull() -> OllPullStream
+    OllPullStream { reader: ollnd.reader(), state: ollpull.state(), read_bytes: 0 }
 
 // Open a `/api/pull` and answer the state to pump.
 //
@@ -245,7 +427,9 @@ pub fn copy<T: LlmcTransport[e]>(t: T, source: Str, destination: Str) -> Result<
 // ```
 pub fn pull_open<T: LlmcTransport[e]>(t: T, model: Str,
                                       insecure: Bool) -> Result<OllPullStream, OllFault> [e]
-    todo("ollama-nv.ollapi.pull_open")
+    let body = ollpull.encode_pull(model, insecure)!
+    open_stream(t, path_of(OllEndpointPull), body)!
+    Ok(fresh_pull())
 
 // A pull in progress: the line reader and the accumulated state.
 pub struct OllPullStream
@@ -270,7 +454,26 @@ pub struct OllPullStep
 //     ollapi.pull_next(t, s)
 // ```
 pub fn pull_next<T: LlmcTransport[e]>(t: T, s: OllPullStream) -> Result<OllPullStep, OllFault> [e]
-    todo("ollama-nv.ollapi.pull_next")
+    let chunk = read_more(t)!
+    if list.len(chunk) == 0
+        if s.state.finished
+            return Ok(OllPullStep { stream: s, events: [] })
+        return Err(OllStreamTruncated(s.state.events_seen))
+    var state = s.state
+    var seen: [OllPullEvent] = []
+    var step = ollnd.feed(s.reader, chunk)!
+    loop
+        match step.line
+            None    =>
+                break
+            Some(l) =>
+                let e = ollpull.event_of(l)!
+                list.push(seen, e)
+                state = ollpull.advance(state, e)
+                step = ollnd.take(step.reader)!
+    Ok(OllPullStep { stream: OllPullStream { reader: step.reader, state: state,
+                                             read_bytes: s.read_bytes + list.len(chunk) },
+                     events: seen })
 
 // Open a `/api/push`, with the same pump.
 //
@@ -282,7 +485,9 @@ pub fn pull_next<T: LlmcTransport[e]>(t: T, s: OllPullStream) -> Result<OllPullS
 // ```
 pub fn push_open<T: LlmcTransport[e]>(t: T, model: Str,
                                       insecure: Bool) -> Result<OllPullStream, OllFault> [e]
-    todo("ollama-nv.ollapi.push_open")
+    let body = ollpull.encode_push(model, insecure)!
+    open_stream(t, path_of(OllEndpointPush), body)!
+    Ok(fresh_pull())
 
 // Open a `/api/create`, with the same pump.
 //
@@ -294,7 +499,9 @@ pub fn push_open<T: LlmcTransport[e]>(t: T, model: Str,
 // ```
 pub fn create_open<T: LlmcTransport[e]>(t: T, name: Str,
                                         m: OllModelfile) -> Result<OllPullStream, OllFault> [e]
-    todo("ollama-nv.ollapi.create_open")
+    let body = ollpull.encode_create(name, m)!
+    open_stream(t, path_of(OllEndpointCreate), body)!
+    Ok(fresh_pull())
 
 // Load a model into memory without generating anything.
 //
@@ -311,7 +518,8 @@ pub fn create_open<T: LlmcTransport[e]>(t: T, name: Str,
 // ```
 pub fn preload<T: LlmcTransport[e]>(t: T, model: Str,
                                     k: OllKeepAlive) -> Result<OllReply, OllFault> [e]
-    todo("ollama-nv.ollapi.preload")
+    let g = ollgen.with_keep_alive(ollgen.generate(model, ""), k)
+    generate(t, g)
 
 // Unload a model from memory now.
 //
@@ -326,7 +534,7 @@ pub fn preload<T: LlmcTransport[e]>(t: T, model: Str,
 //     ollapi.unload(t, model)
 // ```
 pub fn unload<T: LlmcTransport[e]>(t: T, model: Str) -> Result<OllReply, OllFault> [e]
-    todo("ollama-nv.ollapi.unload")
+    preload(t, model, OllKeepNone)
 
 // The path an endpoint is reached at.
 //
@@ -341,7 +549,20 @@ pub fn unload<T: LlmcTransport[e]>(t: T, model: Str) -> Result<OllReply, OllFaul
 //     // : /api/chat
 // ```
 pub fn path_of(e: OllEndpoint) -> Str []
-    todo("ollama-nv.ollapi.path_of")
+    match e
+        OllEndpointGenerate   => "/api/generate"
+        OllEndpointChat       => "/api/chat"
+        OllEndpointEmbed      => "/api/embed"
+        OllEndpointEmbeddings => "/api/embeddings"
+        OllEndpointTags       => "/api/tags"
+        OllEndpointShow       => "/api/show"
+        OllEndpointPs         => "/api/ps"
+        OllEndpointVersion    => "/api/version"
+        OllEndpointPull       => "/api/pull"
+        OllEndpointPush       => "/api/push"
+        OllEndpointCreate     => "/api/create"
+        OllEndpointDelete     => "/api/delete"
+        OllEndpointCopy       => "/api/copy"
 
 // One endpoint of this API.
 pub enum OllEndpoint
@@ -374,7 +595,13 @@ pub enum OllEndpoint
 //     // : true
 // ```
 pub fn streams(e: OllEndpoint) -> Bool []
-    todo("ollama-nv.ollapi.streams")
+    match e
+        OllEndpointGenerate => true
+        OllEndpointChat     => true
+        OllEndpointPull     => true
+        OllEndpointPush     => true
+        OllEndpointCreate   => true
+        _                   => false
 
 // Whether a reply's status and body mean the server is simply not
 // running.
@@ -390,4 +617,4 @@ pub fn streams(e: OllEndpoint) -> Bool []
 //     // : true
 // ```
 pub fn is_not_running(p: LlmcProvider, transport_message: Str) -> Bool []
-    todo("ollama-nv.ollapi.is_not_running")
+    is_refusal(transport_message)

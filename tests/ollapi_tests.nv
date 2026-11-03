@@ -1,9 +1,6 @@
 // ollapi_tests.nv — the endpoints driven over bytes already in
 // memory, and the rest of the public surface.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: ollama-nv.<module>.<fn>`.
-//
 // THE COMPILER MAKES THE FIRST ASSERTION BEFORE THE RUN STARTS.
 // `OllScript` implements llm-client-nv's `LlmcTransport[]`, and the
 // calls that drive an endpoint over it carry no effect row at all.
@@ -138,7 +135,7 @@ fn test_which_endpoints_stream_comes_from_the_endpoint() [io]
     // Not from a `Content-Type` the server spells two ways across
     // versions.
     test.assert(ollapi.streams(OllEndpointPull))
-    test.assert(ollapi.streams(OllEndpointTags) == false)
+    test.assert(not ollapi.streams(OllEndpointTags))
 
 @test
 fn test_the_local_provider_carries_no_key() [io]
@@ -148,7 +145,7 @@ fn test_the_local_provider_carries_no_key() [io]
     let p = ollapi.local_provider()
 
     test.assert(llmcreq.provider_base_url(p) == "http://127.0.0.1:11434")
-    test.assert(llmcreq.key_is_set(p) == false)
+    test.assert(not llmcreq.key_is_set(p))
 
     test.case("and a server elsewhere is the same value with another origin")
     test.assert(llmcreq.provider_base_url(ollapi.provider_at("http://gpu:11434"))

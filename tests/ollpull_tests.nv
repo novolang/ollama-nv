@@ -1,10 +1,6 @@
 // ollpull_tests.nv — the two failures a simpler pull API produces and
 // nobody notices.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: ollama-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // NO SOCKET IN THIS FILE.  `ollpull` and `ollnd` are `core`-shaped
 // inside a `host` package: every row is `[]`, so a twenty-minute
 // download is four lines of a string here.
@@ -97,7 +93,7 @@ fn test_a_pull_is_over_only_when_it_said_success() [io]
     s = ollpull.advance(s, OllPullProgress("sha256:aaa", 4000, 4000))
 
     test.case("bytes alone are not the end")
-    test.assert(ollpull.succeeded(s) == false)
+    test.assert(not ollpull.succeeded(s))
 
     s = ollpull.advance(s, OllPullDone)
 
@@ -111,7 +107,7 @@ fn test_an_interrupted_pull_is_not_a_failed_one() [io]
     var s = ollpull.state()
     s = ollpull.advance(s, OllPullProgress("sha256:aaa", 2000, 4000))
 
-    test.assert(ollpull.succeeded(s) == false)
+    test.assert(not ollpull.succeeded(s))
     test.assert(ollpull.fraction(s) > 0.0)
 
 @test
@@ -189,7 +185,7 @@ fn test_the_terminator_is_a_field_and_not_a_sentinel() [io]
     // stream is `"done": true` on the last object, which is what makes
     // a truncated stream distinguishable at all.
     test.assert(ollnd.is_done("{\"done\":true}"))
-    test.assert(ollnd.is_done("{\"done\":false}") == false)
+    test.assert(not ollnd.is_done("{\"done\":false}"))
 
 @test
 fn test_a_pull_request_names_the_model_and_its_insecure_flag() [io]

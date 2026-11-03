@@ -1,8 +1,6 @@
 // ollfault.nv — why a call to the local server did not produce what
 // was asked for.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[]` throughout.
 //
 // A SEPARATE VOCABULARY FROM `LlmcFault`, AND THAT IS THE DESIGN
@@ -35,6 +33,9 @@
 //   than the machine's RAM or VRAM fails at LOAD time, minutes into a
 //   call, with a message about allocation.  `OllModelLoadFailed`
 //   carries it.
+
+use std.json
+use std.str
 
 // Why a call did not produce what was asked for.
 pub enum OllFault
@@ -70,6 +71,35 @@ pub enum OllFault
     // argument is missing.
     OllBadModelfile(line: Int, what: Str)
 
+// The text of an error body: the `error` member of a JSON object, or
+// the body itself.
+fn message_of(body: Str) -> Str
+    match json.parse(body)
+        None    => str.trim(body)
+        Some(v) => json.get_str(v, "error") ?? str.trim(body)
+
+// The first quoted word of a message, or empty: the model a server
+// names between quotes.
+fn quoted_name(text: Str) -> Str
+    let n = str.len(text)
+    var i = 0
+    while i < n
+        let b = str.byte_at_or(text, i, 0)
+        if b == 34 or b == 39
+            match str.index_from(text, str.from_byte(b), i + 1)
+                Some(j) =>
+                    return str.slice(text, i + 1, j)
+                None    =>
+                    return ""
+        i = i + 1
+    ""
+
+// Whether a server error is the memory failure a load ends in.
+fn is_load_failure(message: Str) -> Bool
+    let low = str.lower(message)
+    str.contains(low, "system memory") or str.contains(low, "unable to load model")
+        or str.contains(low, "failed to load model") or str.contains(low, "out of memory")
+
 // Whether trying again could produce a different answer.
 //
 // TRUE for `OllTransportFailed` and `OllServerError`; false for
@@ -85,7 +115,10 @@ pub enum OllFault
 //     // : false
 // ```
 pub fn is_retryable(f: OllFault) -> Bool []
-    todo("ollama-nv.ollfault.is_retryable")
+    match f
+        OllTransportFailed(_) => true
+        OllServerError(_, _)  => true
+        _                     => false
 
 // Whether a pull would fix it.
 //
@@ -101,7 +134,9 @@ pub fn is_retryable(f: OllFault) -> Bool []
 //     // : true
 // ```
 pub fn wants_pull(f: OllFault) -> Bool []
-    todo("ollama-nv.ollfault.wants_pull")
+    match f
+        OllModelNotPulled(_) => true
+        _                    => false
 
 // The model a fault names, or empty.
 //
@@ -113,7 +148,10 @@ pub fn wants_pull(f: OllFault) -> Bool []
 //     // : llama3
 // ```
 pub fn model_of(f: OllFault) -> Str []
-    todo("ollama-nv.ollfault.model_of")
+    match f
+        OllModelNotPulled(model)     => model
+        OllModelLoadFailed(model, _) => model
+        _                            => ""
 
 // The fault a status and a body imply.
 //
@@ -128,15 +166,23 @@ pub fn model_of(f: OllFault) -> Str []
 //     // : true
 // ```
 pub fn of_status(status: Int, body: Str) -> OllFault []
-    todo("ollama-nv.ollfault.of_status")
+    let message = message_of(body)
+    if status == 404
+        let model = quoted_name(message)
+        if model != ""
+            return OllModelNotPulled(model)
+        return OllBadRequest(message)
+    if status >= 400 and status < 500
+        return OllBadRequest(message)
+    if status >= 500 and is_load_failure(message)
+        return OllModelLoadFailed(quoted_name(message), message)
+    OllServerError(status, message)
 
 // The rule every `OllFault` is printed by: say what the server's state
 // is, and what would change it.
 //
 // `Result<T, E>` requires `E: Error` (SPEC § 3.4), so this impl is what
-// makes every fallible signature in the package spellable.  It carries
-// a body on an interface release because a panic reporting a fault
-// through a `todo()` would print the wrong sentence.
+// makes every fallible signature in the package spellable.
 //
 // ```novo ignore
 // use ollfault

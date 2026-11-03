@@ -1,0 +1,762 @@
+// ollama_text_edge_tests.nv — the refusals, the spellings and the
+// arithmetic the oracle suites do not reach: the fault vocabulary, the
+// line reader, the pull accumulator, the model reference and the
+// Modelfile.
+//
+// Every value below is written out by hand from the server's own
+// documented shapes, never produced by the package under test.
+
+use std.test
+use std.bytes
+use std.json
+use std.list
+use ollfault
+use ollmodel
+use ollnd
+use ollpull
+
+fn chunk(text: Str) -> [u8]
+    bytes.to_byte_list(bytes.from_str(text))
+
+// A fault as `kind:payload`, so one string compares the variant and
+// its fields.
+fn kind(f: OllFault) -> Str
+    match f
+        OllServerNotRunning(a)   => "not_running:${a}"
+        OllModelNotPulled(m)     => "not_pulled:${m}"
+        OllModelLoadFailed(m, w) => "load_failed:${m}:${w}"
+        OllBadRequest(w)         => "bad_request:${w}"
+        OllServerError(s, w)     => "server_error:${s}:${w}"
+        OllTransportFailed(w)    => "transport:${w}"
+        OllStreamError(w)        => "stream_error:${w}"
+        OllStreamTruncated(n)    => "truncated:${n}"
+        OllMalformedReply(w)     => "malformed:${w}"
+        OllBadModelName(n)       => "bad_name:${n}"
+        OllBadModelfile(l, w)    => "bad_modelfile:${l}:${w}"
+
+fn kind_of_status(status: Int, body: Str) -> Str
+    kind(ollfault.of_status(status, body))
+
+// An event as `kind:payload`.
+fn show(e: OllPullEvent) -> Str
+    match e
+        OllPullStatus(s)         => "status:${s}"
+        OllPullProgress(d, c, t) => "progress:${d}:${c}:${t}"
+        OllPullDone              => "done"
+        OllPullFailed(m)         => "failed:${m}"
+
+fn event(line: Str) -> Str
+    match ollpull.event_of(line)
+        Ok(e)  => show(e)
+        Err(f) => "error:${kind(f)}"
+
+// The refusal text of a reply that must be a refusal.
+fn refused_with(r: Result<OllModelName, OllFault>) -> Str
+    match r
+        Ok(_)  => "accepted"
+        Err(f) => kind(f)
+
+fn parsed_kinds(text: Str) -> Str
+    match ollmodel.modelfile_of(text)
+        Err(f) => "error:${kind(f)}"
+        Ok(m)  => "ok:${list.len(m.instructions)}"
+
+fn first_of(text: Str) -> OllModelfile
+    match ollmodel.modelfile_of(text)
+        Ok(m)  => m
+        Err(_) => ollmodel.from("never")
+
+fn rendered(m: OllModelfile) -> Str
+    match ollmodel.render(m)
+        Ok(t)  => t
+        Err(f) => "error:${kind(f)}"
+
+// ── the fault vocabulary ────────────────────────────────────────────
+
+@test
+fn test_only_a_transport_or_a_server_failure_is_worth_retrying() [io]
+    test.assert(ollfault.is_retryable(OllTransportFailed("reset")))
+    test.assert(ollfault.is_retryable(OllServerError(503, "busy")))
+    test.assert(not ollfault.is_retryable(OllModelNotPulled("m")))
+    test.assert(not ollfault.is_retryable(OllBadRequest("no")))
+    test.assert(not ollfault.is_retryable(OllStreamTruncated(3)))
+
+@test
+fn test_only_a_missing_model_wants_a_pull() [io]
+    test.assert(ollfault.wants_pull(OllModelNotPulled("m")))
+    test.assert(not ollfault.wants_pull(OllModelLoadFailed("m", "memory")))
+    test.assert(not ollfault.wants_pull(OllServerNotRunning("a")))
+
+@test
+fn test_a_fault_names_its_model_only_when_it_has_one() [io]
+    test.assert_eq_str(ollfault.model_of(OllModelNotPulled("a")), "a")
+    test.assert_eq_str(ollfault.model_of(OllModelLoadFailed("b", "memory")), "b")
+    test.assert_eq_str(ollfault.model_of(OllBadRequest("c")), "")
+    test.assert_eq_str(ollfault.model_of(OllServerError(500, "d")), "")
+
+@test
+fn test_a_status_and_a_body_become_the_fault_a_caller_can_act_on() [io]
+    test.case("a 404 naming a model, in the JSON the server writes")
+    test.assert_eq_str(kind_of_status(404,
+        "{\"error\":\"model \\\"llama3\\\" not found, try pulling it first\"}"),
+        "not_pulled:llama3")
+
+    test.case("and in the older single-quoted spelling, as plain text")
+    test.assert_eq_str(kind_of_status(404, "model 'qwen:7b' not found"), "not_pulled:qwen:7b")
+
+    test.case("a 404 naming no model is a request for something that is not there")
+    test.assert_eq_str(kind_of_status(404, "404 page not found"),
+        "bad_request:404 page not found")
+    test.assert_eq_str(kind_of_status(404, "model 'unterminated not found"),
+        "bad_request:model 'unterminated not found")
+
+    test.case("another 4xx is a bad request, with the error member as its message")
+    test.assert_eq_str(kind_of_status(400, "{\"error\":\"model is required\"}"),
+        "bad_request:model is required")
+    test.assert_eq_str(kind_of_status(499, "  odd  "), "bad_request:odd")
+
+    test.case("a 5xx that is the memory failure of a load")
+    test.assert_eq_str(kind_of_status(500,
+        "{\"error\":\"model requires more system memory (8.0 GiB) than is available (4.0 GiB)\"}"),
+        "load_failed::model requires more system memory (8.0 GiB) than is available (4.0 GiB)")
+    test.assert_eq_str(kind_of_status(500, "unable to load model: \"llama3\""),
+        "load_failed:llama3:unable to load model: \"llama3\"")
+    test.assert_eq_str(kind_of_status(503, "llm server FAILED TO LOAD MODEL"),
+        "load_failed::llm server FAILED TO LOAD MODEL")
+    test.assert_eq_str(kind_of_status(500, "CUDA out of memory"),
+        "load_failed::CUDA out of memory")
+
+    test.case("any other 5xx, and a status outside both ranges, is a server error")
+    test.assert_eq_str(kind_of_status(500, "{\"error\":\"boom\"}"), "server_error:500:boom")
+    test.assert_eq_str(kind_of_status(302, "moved"), "server_error:302:moved")
+    test.assert_eq_str(kind_of_status(399, "{\"x\":1}"), "server_error:399:{\"x\":1}")
+
+@test
+fn test_every_fault_says_what_the_server_s_state_is_and_what_would_change_it() [io]
+    test.assert_eq_str(OllServerNotRunning("http://h:1").message(),
+        "nothing is listening on http://h:1 — is `ollama serve` running?")
+    test.assert_eq_str(OllModelNotPulled("m").message(),
+        "m is not on this machine — pull it first")
+    test.assert_eq_str(OllModelLoadFailed("m", "memory").message(),
+        "m could not be loaded: memory")
+    test.assert_eq_str(OllBadRequest("no").message(), "the request was refused: no")
+    test.assert_eq_str(OllServerError(503, "busy").message(), "503 from the server: busy")
+    test.assert_eq_str(OllTransportFailed("reset").message(),
+        "the request never completed: reset")
+    test.assert_eq_str(OllStreamError("boom").message(),
+        "the stream reported a failure inside a 200: boom")
+    test.assert_eq_str(OllStreamTruncated(4).message(),
+        "the stream ended after 4 objects with no done marker")
+    test.assert_eq_str(OllMalformedReply("models list").message(),
+        "the reply had no models list")
+    test.assert_eq_str(OllBadModelName("a b").message(),
+        "a b is not a model reference this package will send")
+    test.assert_eq_str(OllBadModelfile(3, "no").message(), "line 3 of the Modelfile: no")
+
+// ── the line reader ─────────────────────────────────────────────────
+
+@test
+fn test_the_default_reader_holds_a_mebibyte_and_nothing_pending() [io]
+    test.assert(ollnd.reader().max_object == 1048576)
+    test.assert(ollnd.reader().offset == 0)
+    test.assert(ollnd.reader_with(7).max_object == 7)
+
+@test
+fn test_a_carriage_return_and_a_blank_line_are_not_part_of_an_object() [io]
+    match ollnd.feed(ollnd.reader(), chunk("\n\r\n{\"a\":1}\r\n{\"b\":2}\n"))
+        Err(_) => test.fail("refused")
+        Ok(s)  =>
+            match s.line
+                None    => test.fail("no line")
+                Some(l) => test.assert_eq_str(l, "{\"a\":1}")
+            test.case("what is left is the second object and its newline")
+            test.assert(ollnd.pending_len(s.reader) == 8)
+            match ollnd.take(s.reader)
+                Err(_) => test.fail("refused")
+                Ok(t)  =>
+                    match t.line
+                        None    => test.fail("no second line")
+                        Some(l) => test.assert_eq_str(l, "{\"b\":2}")
+                    test.case("and then nothing is pending")
+                    test.assert(ollnd.pending_len(t.reader) == 0)
+                    match ollnd.take(t.reader)
+                        Err(_) => test.fail("refused")
+                        Ok(u)  =>
+                            match u.line
+                                Some(_) => test.fail("a third line out of nothing")
+                                None    => test.assert(true)
+
+@test
+fn test_a_half_object_is_held_and_counted() [io]
+    match ollnd.feed(ollnd.reader(), chunk("{\"a\":"))
+        Err(_) => test.fail("refused")
+        Ok(s)  =>
+            test.assert(ollnd.pending_len(s.reader) == 5)
+            match ollnd.feed(s.reader, chunk("1}\n{"))
+                Err(_) => test.fail("refused")
+                Ok(t)  =>
+                    match t.line
+                        None    => test.fail("no line")
+                        Some(l) => test.assert_eq_str(l, "{\"a\":1}")
+                    test.assert(ollnd.pending_len(t.reader) == 1)
+
+@test
+fn test_an_object_longer_than_the_limit_is_refused_whole_or_in_part() [io]
+    test.case("a line that arrived whole")
+    match ollnd.feed(ollnd.reader_with(5), chunk("abcdefgh\n"))
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "malformed:object of at most 5 bytes: the line is longer")
+
+    test.case("a line that has not ended and is already too long")
+    match ollnd.feed(ollnd.reader_with(5), chunk("abcdefgh"))
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "malformed:object of at most 5 bytes: the line is longer")
+
+    test.case("a line of exactly the limit is accepted")
+    match ollnd.feed(ollnd.reader_with(5), chunk("abcde\n"))
+        Err(_) => test.fail("refused")
+        Ok(s)  =>
+            match s.line
+                None    => test.fail("no line")
+                Some(l) => test.assert_eq_str(l, "abcde")
+
+    test.case("a carriage return is not counted against it")
+    match ollnd.feed(ollnd.reader_with(5), chunk("abcde\r\n"))
+        Err(_) => test.fail("refused")
+        Ok(s)  => test.assert(s.line != None)
+
+@test
+fn test_a_line_is_parsed_as_an_object_and_nothing_else() [io]
+    match ollnd.parse("  {\"done\": true}  ")
+        Err(_) => test.fail("refused")
+        Ok(v)  => test.assert(json.get_bool(v, "done") == Some(true))
+    match ollnd.parse("[1,2]")
+        Ok(_)  => test.fail("an array is not an object")
+        Err(f) => test.assert_eq_str(kind(f), "malformed:JSON object on the line")
+    match ollnd.parse("not json")
+        Ok(_)  => test.fail("text is not an object")
+        Err(f) => test.assert_eq_str(kind(f), "malformed:JSON object on the line")
+
+@test
+fn test_an_error_object_is_told_from_one_that_is_not() [io]
+    test.assert(ollnd.is_error("{\"error\":\"file does not exist\"}"))
+    test.assert(not ollnd.is_error("{\"status\":\"success\"}"))
+    test.assert(not ollnd.is_error("not json"))
+
+    test.case("the message is the error text, or the error value when it is not text")
+    match ollnd.error_of("{\"error\":\"file does not exist\"}")
+        Some(f) => test.assert_eq_str(kind(f), "stream_error:file does not exist")
+        None    => test.fail("no fault")
+    match ollnd.error_of("{\"error\":{\"code\":1}}")
+        Some(f) => test.assert_eq_str(kind(f), "stream_error:{\"code\":1}")
+        None    => test.fail("no fault")
+    test.assert(ollnd.error_of("[1]") == None)
+    test.assert(ollnd.error_of("{\"done\":true}") == None)
+
+@test
+fn test_done_is_a_field_that_must_be_true() [io]
+    test.assert(ollnd.is_done("{\"done\":true}"))
+    test.assert(not ollnd.is_done("{\"done\":false}"))
+    test.assert(not ollnd.is_done("{\"response\":\"x\"}"))
+    test.assert(not ollnd.is_done("garbage"))
+
+@test
+fn test_a_whole_buffer_is_cut_into_lines_and_a_last_unterminated_one_counts() [io]
+    match ollnd.lines_of(chunk("{\"a\":1}\n{\"b\":2}"))
+        Err(_) => test.fail("refused")
+        Ok(ls) =>
+            test.assert(list.len(ls) == 2)
+            test.assert_eq_str(ls[1], "{\"b\":2}")
+    match ollnd.lines_of(chunk("{\"a\":1}\n\n   "))
+        Err(_) => test.fail("refused")
+        Ok(ls) =>
+            test.case("blank lines and a blank tail are not objects")
+            test.assert(list.len(ls) == 1)
+    match ollnd.lines_of(chunk("x"))
+        Err(_) => test.fail("refused")
+        Ok(ls) => test.assert(list.len(ls) == 1)
+
+// ── the pull accumulator ────────────────────────────────────────────
+
+@test
+fn test_a_line_becomes_the_event_it_says() [io]
+    test.assert_eq_str(event("{\"status\":\"pulling manifest\"}"), "status:pulling manifest")
+    test.assert_eq_str(event("{\"status\":\"pulling sha256:a\",\"digest\":\"sha256:a\",\"total\":10,\"completed\":4}"),
+        "progress:sha256:a:4:10")
+    test.case("a layer not yet started has no `completed` and is at zero")
+    test.assert_eq_str(event("{\"status\":\"pulling sha256:a\",\"digest\":\"sha256:a\",\"total\":10}"),
+        "progress:sha256:a:0:10")
+    test.case("a digest with no total is a step, not a byte count")
+    test.assert_eq_str(event("{\"status\":\"verifying\",\"digest\":\"sha256:a\"}"), "status:verifying")
+    test.case("a total with no digest is the same")
+    test.assert_eq_str(event("{\"status\":\"pulling\",\"total\":5}"), "status:pulling")
+    test.assert_eq_str(event("{\"status\":\"success\"}"), "done")
+    test.assert_eq_str(event("{\"error\":\"boom\"}"), "failed:boom")
+    test.assert_eq_str(event("{\"error\":{\"x\":1}}"), "failed:{\"x\":1}")
+    test.case("an object with no status says nothing")
+    test.assert_eq_str(event("{\"foo\":1}"), "error:malformed:status")
+    test.assert_eq_str(event("nope"), "error:malformed:JSON object on the line")
+
+@test
+fn test_only_a_failure_is_a_failure_and_carries_a_fault() [io]
+    test.assert(ollpull.is_failure(OllPullFailed("x")))
+    test.assert(not ollpull.is_failure(OllPullDone))
+    test.assert(not ollpull.is_failure(OllPullStatus("s")))
+    test.assert(not ollpull.is_failure(OllPullProgress("d", 1, 2)))
+    match ollpull.fault_of(OllPullFailed("boom"))
+        Some(f) => test.assert_eq_str(kind(f), "stream_error:boom")
+        None    => test.fail("no fault")
+    test.assert(ollpull.fault_of(OllPullDone) == None)
+    test.assert(ollpull.fault_of(OllPullStatus("s")) == None)
+
+@test
+fn test_a_failure_after_success_takes_the_success_back() [io]
+    var s = ollpull.advance(ollpull.state(), OllPullProgress("sha256:a", 10, 10))
+    s = ollpull.advance(s, OllPullDone)
+
+    test.case("success closes the layer in flight")
+    test.assert(s.finished)
+    test.assert(s.current_digest == "")
+    test.assert(s.done_bytes == 10)
+    test.assert(ollpull.overall(s).layers_done == 1)
+    test.assert_eq_str(s.status, "success")
+
+    s = ollpull.advance(s, OllPullFailed("late"))
+    test.case("and a failure says so in the status and is not a success")
+    test.assert_eq_str(s.status, "failed: late")
+    test.assert(not ollpull.succeeded(s))
+
+@test
+fn test_a_layer_reported_again_after_it_finished_is_not_reopened() [io]
+    var s = ollpull.state()
+    s = ollpull.advance(s, OllPullProgress("sha256:a", 10, 10))
+    s = ollpull.advance(s, OllPullProgress("sha256:b", 1, 100))
+    s = ollpull.advance(s, OllPullProgress("sha256:a", 10, 10))
+
+    test.assert_eq_str(s.current_digest, "sha256:b")
+    test.assert(s.current_completed == 1)
+    test.assert(ollpull.overall(s).total == 110)
+    test.assert(ollpull.overall(s).layers_done == 1)
+
+@test
+fn test_every_event_is_counted() [io]
+    var s = ollpull.state()
+    test.assert(s.events_seen == 0)
+    s = ollpull.advance(s, OllPullStatus("pulling manifest"))
+    s = ollpull.advance(s, OllPullProgress("sha256:a", 1, 2))
+    s = ollpull.advance(s, OllPullProgress("sha256:b", 1, 2))
+    s = ollpull.advance(s, OllPullDone)
+    test.assert(s.events_seen == 4)
+    test.assert(list.len(s.done_digests) == 2)
+
+@test
+fn test_the_fraction_is_zero_before_anything_is_known_and_one_at_the_end() [io]
+    test.assert(ollpull.fraction(ollpull.state()) == 0.0)
+    let half = ollpull.advance(ollpull.state(), OllPullProgress("sha256:a", 500, 1000))
+    test.assert_approx(ollpull.fraction(half), 0.5, 0.0000001)
+    let full = ollpull.advance(ollpull.state(), OllPullProgress("sha256:a", 1000, 1000))
+    test.assert(ollpull.fraction(full) == 1.0)
+    let over = ollpull.advance(ollpull.state(), OllPullProgress("sha256:a", 2000, 1000))
+    test.assert(ollpull.fraction(over) == 1.0)
+    let none = ollpull.advance(ollpull.state(), OllPullProgress("sha256:a", 0, 0))
+    test.assert(ollpull.fraction(none) == 0.0)
+
+@test
+fn test_the_line_a_terminal_prints_says_words_or_bytes_and_the_layer() [io]
+    test.assert_eq_str(ollpull.describe(ollpull.state()), "waiting for the server")
+
+    test.case("a step before any layer is only its words")
+    let manifest = ollpull.advance(ollpull.state(), OllPullStatus("pulling manifest"))
+    test.assert_eq_str(ollpull.describe(manifest), "pulling manifest")
+
+    test.case("bytes when a layer is counting, in the unit that keeps them above one")
+    test.assert_eq_str(ollpull.describe(
+        ollpull.advance(ollpull.state(), OllPullProgress("sha256:a", 500, 1000))),
+        "layer 1: 500 B of 1000 B (50%)")
+    test.assert_eq_str(ollpull.describe(
+        ollpull.advance(ollpull.state(), OllPullProgress("sha256:a", 1536, 4096))),
+        "layer 1: 1.5 KiB of 4.0 KiB (37%)")
+    test.assert_eq_str(ollpull.describe(
+        ollpull.advance(ollpull.state(), OllPullProgress("sha256:a", 3670016, 8388608))),
+        "layer 1: 3.5 MiB of 8.0 MiB (43%)")
+    test.assert_eq_str(ollpull.describe(
+        ollpull.advance(ollpull.state(), OllPullProgress("sha256:a", 2147483648, 4294967296))),
+        "layer 1: 2.0 GiB of 4.0 GiB (50%)")
+    test.assert_eq_str(ollpull.describe(
+        ollpull.advance(ollpull.state(), OllPullProgress("sha256:a", 1023, 1024))),
+        "layer 1: 1023 B of 1.0 KiB (99%)")
+
+    test.case("the second layer is layer two")
+    var two = ollpull.advance(ollpull.state(), OllPullProgress("sha256:a", 4000, 4000))
+    two = ollpull.advance(two, OllPullProgress("sha256:b", 0, 4000))
+    test.assert_eq_str(ollpull.describe(two), "layer 2: 0 B of 3.9 KiB (0%)")
+
+    test.case("a step in the middle of a layer keeps the layer number beside the words")
+    let verifying = ollpull.advance(two, OllPullStatus("verifying sha256 digest"))
+    test.assert_eq_str(ollpull.describe(verifying), "verifying sha256 digest (layer 2)")
+
+    test.case("the end reports the layers and the bytes")
+    var done = ollpull.advance(ollpull.state(), OllPullProgress("sha256:a", 1000, 1000))
+    done = ollpull.advance(done, OllPullDone)
+    test.assert_eq_str(ollpull.describe(done), "success: 1 layers, 1000 B")
+
+@test
+fn test_a_pull_a_push_and_a_create_are_sent_with_their_flags() [io]
+    match ollpull.encode_pull("llama3", false)
+        Ok(v)  => test.assert_eq_str(json.stringify(v),
+                    "{\"model\":\"llama3\",\"insecure\":false,\"stream\":true}")
+        Err(_) => test.fail("refused")
+    match ollpull.encode_pull("reg.io:5000/team/m:t", true)
+        Ok(v)  => test.assert_eq_str(json.stringify(v),
+                    "{\"model\":\"reg.io:5000/team/m:t\",\"insecure\":true,\"stream\":true}")
+        Err(_) => test.fail("refused")
+    match ollpull.encode_push("me/llama3", true)
+        Ok(v)  => test.assert_eq_str(json.stringify(v),
+                    "{\"model\":\"me/llama3\",\"insecure\":true,\"stream\":true}")
+        Err(_) => test.fail("refused")
+    match ollpull.encode_push("a b", false)
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "bad_name:a b")
+    match ollpull.encode_pull("llama3:", false)
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "bad_name:llama3:")
+
+@test
+fn test_a_create_body_carries_every_instruction_in_the_form_the_server_reads() [io]
+    let text = "FROM llama3\nPARAMETER temperature 0.7\nPARAMETER num_ctx 4096\nPARAMETER stop \"<end>\"\nPARAMETER stop \"</s>\"\nPARAMETER label fancy\nTEMPLATE {{ .Prompt }}\nSYSTEM be brief\nLICENSE MIT\nMESSAGE user hi\nMESSAGE assistant hello\n"
+    match ollpull.encode_create("mine", first_of(text))
+        Err(_) => test.fail("refused")
+        Ok(v)  => test.assert_eq_str(json.stringify(v),
+            "{\"model\":\"mine\",\"from\":\"llama3\",\"stream\":true,\"parameters\":{\"temperature\":0.7,\"num_ctx\":4096,\"label\":\"fancy\",\"stop\":[\"<end>\",\"</s>\"]},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"hello\"}],\"template\":\"{{ .Prompt }}\",\"system\":\"be brief\",\"license\":\"MIT\"}")
+
+    test.case("a base alone has empty parameters and messages and no text members")
+    match ollpull.encode_create("mine", ollmodel.from("llama3"))
+        Err(_) => test.fail("refused")
+        Ok(v)  => test.assert_eq_str(json.stringify(v),
+            "{\"model\":\"mine\",\"from\":\"llama3\",\"stream\":true,\"parameters\":{},\"messages\":[]}")
+
+    test.case("the last template, system and licence win")
+    let twice = first_of("FROM a\nSYSTEM one\nSYSTEM two\nTEMPLATE t1\nTEMPLATE t2\nLICENSE l1\nLICENSE l2\n")
+    match ollpull.encode_create("mine", twice)
+        Err(_) => test.fail("refused")
+        Ok(v)  =>
+            test.assert(json.get_str(v, "system") == Some("two"))
+            test.assert(json.get_str(v, "template") == Some("t2"))
+            test.assert(json.get_str(v, "license") == Some("l2"))
+
+@test
+fn test_a_create_that_cannot_be_sent_is_refused_before_it_is() [io]
+    match ollpull.encode_create("a b", ollmodel.from("llama3"))
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "bad_name:a b")
+    match ollpull.encode_create("mine", OllModelfile { instructions: [OllSystem("x")] })
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "bad_modelfile:1:the Modelfile has no FROM")
+    let lora = ollmodel.with_instruction(
+                   ollmodel.with_instruction(ollmodel.from("llama3"), OllSystem("x")),
+                   OllAdapter("./lora"))
+    match ollpull.encode_create("mine", lora)
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f),
+            "bad_modelfile:3:an ADAPTER path cannot be sent: the server takes the digest of an uploaded blob")
+
+@test
+fn test_a_stream_held_whole_stops_at_the_first_failure() [io]
+    let body = "{\"status\":\"pulling manifest\"}\n{\"error\":\"boom\"}\n{\"status\":\"success\"}\n"
+    match ollpull.events_of(body)
+        Err(_) => test.fail("refused")
+        Ok(es) =>
+            test.assert(list.len(es) == 2)
+            test.assert_eq_str(show(es[0]), "status:pulling manifest")
+            test.assert_eq_str(show(es[1]), "failed:boom")
+    match ollpull.events_of("{\"status\":\"pulling manifest\"}\n[1]\n")
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "malformed:JSON object on the line")
+    match ollpull.events_of("{\"status\":\"success\"}")
+        Err(_) => test.fail("refused")
+        Ok(es) => test.assert(list.len(es) == 1)
+
+// ── the model reference ─────────────────────────────────────────────
+
+@test
+fn test_a_reference_is_split_at_every_slash_and_one_colon() [io]
+    match ollmodel.name_of("library/llama3:8b")
+        Err(_) => test.fail("refused")
+        Ok(n)  =>
+            test.assert_eq_str(n.host, "registry.ollama.ai")
+            test.assert_eq_str(n.namespace, "library")
+            test.assert_eq_str(n.model, "llama3")
+            test.assert_eq_str(n.tag, "8b")
+    match ollmodel.name_of("me/tool")
+        Err(_) => test.fail("refused")
+        Ok(n)  =>
+            test.assert_eq_str(n.namespace, "me")
+            test.assert_eq_str(ollmodel.canonical(n), "registry.ollama.ai/me/tool:latest")
+    match ollmodel.name_of("reg.io:5000/team/m_1.x-y:q4_K_M")
+        Err(_) => test.fail("refused")
+        Ok(n)  =>
+            test.assert_eq_str(n.host, "reg.io:5000")
+            test.assert_eq_str(n.namespace, "team")
+            test.assert_eq_str(n.model, "m_1.x-y")
+            test.assert_eq_str(n.tag, "q4_K_M")
+
+@test
+fn test_a_reference_the_package_will_not_send_is_refused_by_name() [io]
+    for bad in ["", "a/b/c/d", "llama3:", ":8b", "llama3:a:b", "a b", "/x", "x/", "llama3:8b/x",
+                "x:y/z", "a//b", "m/n/", "h st/n/m", "é"]
+        test.case(bad)
+        test.assert_eq_str(refused_with(ollmodel.name_of(bad)), "bad_name:${bad}")
+        test.assert(not ollmodel.is_reference(bad))
+    test.assert(ollmodel.is_reference("llama3"))
+    test.assert(ollmodel.is_reference("A-Z_0.9"))
+
+@test
+fn test_the_short_form_drops_exactly_what_the_server_would_fill_in() [io]
+    for pair in [("llama3", "llama3"), ("llama3:latest", "llama3"),
+                 ("library/llama3:8b", "llama3:8b"), ("me/tool", "me/tool"),
+                 ("registry.ollama.ai/me/tool:2", "me/tool:2"),
+                 ("reg.io/library/m", "reg.io/library/m"),
+                 ("reg.io/team/m:t", "reg.io/team/m:t")]
+        test.case(pair.0)
+        match ollmodel.name_of(pair.0)
+            Err(_) => test.fail("refused")
+            Ok(n)  => test.assert_eq_str(ollmodel.short(n), pair.1)
+
+// ── what the server reports ─────────────────────────────────────────
+
+@test
+fn test_details_read_what_is_there_and_skip_what_is_not_text() [io]
+    match json.parse("{\"format\":\"gguf\",\"family\":\"llama\",\"families\":[\"llama\",3,\"clip\"],\"parameter_size\":\"8.0B\",\"quantization_level\":\"Q4_0\"}")
+        None    => test.fail("not json")
+        Some(v) =>
+            let d = ollmodel.details_of(v)
+            test.assert_eq_str(d.format, "gguf")
+            test.assert_eq_str(d.family, "llama")
+            test.assert(list.len(d.families) == 2)
+            test.assert_eq_str(d.families[1], "clip")
+            test.assert_eq_str(d.parameter_size, "8.0B")
+            test.assert_eq_str(d.quantization_level, "Q4_0")
+
+@test
+fn test_a_listing_names_every_field_and_refuses_what_is_not_a_listing() [io]
+    let body = "{\"models\":[{\"name\":\"a:1\",\"digest\":\"sha256:a\",\"size\":42,\"modified_at\":\"2026-09-01T10:00:00Z\",\"details\":{\"family\":\"llama\"}},{}]}"
+    match ollmodel.decode_tags(body)
+        Err(_) => test.fail("refused")
+        Ok(ts) =>
+            test.assert(list.len(ts) == 2)
+            test.assert_eq_str(ts[0].name, "a:1")
+            test.assert_eq_str(ts[0].digest, "sha256:a")
+            test.assert(ts[0].size_bytes == 42)
+            test.assert_eq_str(ts[0].modified_at, "2026-09-01T10:00:00Z")
+            test.assert_eq_str(ts[0].details.family, "llama")
+            test.case("a bare entry is empty and not an error")
+            test.assert_eq_str(ts[1].name, "")
+            test.assert(ts[1].size_bytes == 0)
+    for bad in ["not json", "[]", "{}", "{\"models\":3}"]
+        test.case(bad)
+        match ollmodel.decode_tags(bad)
+            Ok(_)  => test.fail("accepted")
+            Err(f) => test.assert(kind(f).starts_with("malformed:"))
+        match ollmodel.decode_ps(bad)
+            Ok(_)  => test.fail("accepted")
+            Err(f) => test.assert(kind(f).starts_with("malformed:"))
+    match ollmodel.decode_tags("{}")
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "malformed:models list")
+    match ollmodel.decode_tags("[]")
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "malformed:JSON object")
+
+@test
+fn test_a_resident_model_reports_its_memory_and_its_eviction() [io]
+    let body = "{\"models\":[{\"name\":\"a:1\",\"digest\":\"sha256:a\",\"size\":5000,\"size_vram\":3000,\"expires_at\":\"2026-09-01T10:05:00Z\"}]}"
+    match ollmodel.decode_ps(body)
+        Err(_) => test.fail("refused")
+        Ok(rs) =>
+            test.assert_eq_str(rs[0].name, "a:1")
+            test.assert_eq_str(rs[0].digest, "sha256:a")
+            test.assert(rs[0].size_bytes == 5000)
+            test.assert(rs[0].size_vram_bytes == 3000)
+            test.assert_eq_str(rs[0].expires_at, "2026-09-01T10:05:00Z")
+            test.assert(ollmodel.is_on_gpu(rs[0]))
+
+@test
+fn test_a_show_reply_is_read_field_by_field() [io]
+    let body = "{\"modelfile\":\"FROM x\",\"parameters\":\"stop \\\"a\\\"\",\"template\":\"{{ .Prompt }}\",\"details\":{\"family\":\"llama\"},\"model_info\":{\"general.architecture\":\"llama\",\"llama.context_length\":8192},\"capabilities\":[\"completion\",7,\"tools\"]}"
+    match ollmodel.decode_show(body)
+        Err(_) => test.fail("refused")
+        Ok(s)  =>
+            test.assert_eq_str(s.modelfile, "FROM x")
+            test.assert_eq_str(s.parameters, "stop \"a\"")
+            test.assert_eq_str(s.template, "{{ .Prompt }}")
+            test.assert_eq_str(s.details.family, "llama")
+            test.assert(list.len(s.capabilities) == 2)
+            test.assert(ollmodel.can(s, "tools"))
+            test.assert(not ollmodel.can(s, "vision"))
+            test.assert(ollmodel.context_length(s) == 8192)
+    match ollmodel.decode_show("[1]")
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "malformed:JSON object")
+    match ollmodel.decode_show("nope")
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "malformed:JSON object")
+
+@test
+fn test_the_context_length_is_found_under_any_architecture_prefix() [io]
+    for pair in [("{\"model_info\":{\"qwen2.context_length\":32768}}", 32768),
+                 ("{\"model_info\":{\"a.b\":1,\"gemma3.context_length\":131072}}", 131072),
+                 ("{\"model_info\":{\"x.context_length\":\"big\"}}", -1),
+                 ("{\"model_info\":{\"x.context_length\":\"big\",\"y.context_length\":4096}}", 4096),
+                 ("{\"model_info\":{\"context_length\":9}}", -1),
+                 ("{\"model_info\":{}}", -1),
+                 ("{}", -1)]
+        test.case(pair.0)
+        match ollmodel.decode_show(pair.0)
+            Err(_) => test.fail("refused")
+            Ok(s)  => test.assert(ollmodel.context_length(s) == pair.1)
+
+// ── the Modelfile ───────────────────────────────────────────────────
+
+@test
+fn test_a_modelfile_is_read_instruction_by_instruction() [io]
+    let text = "# a comment\n\n  from llama3  \nparameter temperature 0.7\nPARAMETER stop \"<end>\"\nPARAMETER stop two words\nADAPTER ./lora.gguf\nTEMPLATE {{ .Prompt }}\nSYSTEM \"be brief\"\nLICENSE MIT\nMESSAGE user hi there\n"
+    let m = first_of(text)
+    test.assert(list.len(m.instructions) == 9)
+    test.assert_eq_str(rendered(m),
+        "FROM llama3\nPARAMETER temperature 0.7\nPARAMETER stop \"<end>\"\nPARAMETER stop \"two words\"\nADAPTER ./lora.gguf\nTEMPLATE {{ .Prompt }}\nSYSTEM be brief\nLICENSE MIT\nMESSAGE user hi there")
+
+@test
+fn test_a_value_between_triple_quotes_may_run_over_lines() [io]
+    let m = first_of("FROM a\nSYSTEM \"\"\"\nline one\nline two\n\"\"\"\nLICENSE \"\"\"short\"\"\"\nMESSAGE assistant \"\"\"x\ny\"\"\"\nTEMPLATE \"\"\"{{ .P }}\n\"\"\"\n")
+    test.assert(list.len(m.instructions) == 5)
+    match m.instructions[1]
+        OllSystem(t) => test.assert_eq_str(t, "\nline one\nline two\n")
+        _            => test.fail("not SYSTEM")
+    match m.instructions[2]
+        OllLicense(t) => test.assert_eq_str(t, "short")
+        _             => test.fail("not LICENSE")
+    match m.instructions[3]
+        OllMessage(r, t) =>
+            test.assert_eq_str(r, "assistant")
+            test.assert_eq_str(t, "x\ny")
+        _                => test.fail("not MESSAGE")
+    match m.instructions[4]
+        OllTemplate(t) => test.assert_eq_str(t, "{{ .P }}\n")
+        _              => test.fail("not TEMPLATE")
+
+@test
+fn test_a_modelfile_refusal_names_the_line_it_is_on() [io]
+    test.assert_eq_str(parsed_kinds(""), "error:bad_modelfile:1:the Modelfile has no FROM")
+    test.assert_eq_str(parsed_kinds("# only a comment\n"),
+        "error:bad_modelfile:1:the Modelfile has no FROM")
+    test.assert_eq_str(parsed_kinds("SYSTEM x\nFROM a\n"),
+        "error:bad_modelfile:1:the first instruction must be FROM")
+    test.assert_eq_str(parsed_kinds("FROM\n"), "error:bad_modelfile:1:from needs an argument")
+    test.assert_eq_str(parsed_kinds("FROM a\nBOGUS q\n"),
+        "error:bad_modelfile:2:bogus is not a Modelfile instruction")
+    test.assert_eq_str(parsed_kinds("FROM a\nPARAMETER temperature\n"),
+        "error:bad_modelfile:2:parameter needs a name and a value")
+    test.assert_eq_str(parsed_kinds("FROM a\nPARAMETER\n"),
+        "error:bad_modelfile:2:parameter needs an argument")
+    test.assert_eq_str(parsed_kinds("FROM a\nMESSAGE user\n"),
+        "error:bad_modelfile:2:message needs a role and a text")
+    test.assert_eq_str(parsed_kinds("FROM a\nSYSTEM\n"), "error:bad_modelfile:2:system needs an argument")
+
+    test.case("a refusal after a multi-line value counts the lines it spanned")
+    test.assert_eq_str(parsed_kinds("FROM a\nSYSTEM \"\"\"x\ny\"\"\"\nBOGUS q\n"),
+        "error:bad_modelfile:4:bogus is not a Modelfile instruction")
+
+    test.case("a quote that never closes")
+    test.assert_eq_str(parsed_kinds("FROM a\nSYSTEM \"\"\"abc\n"),
+        "error:bad_modelfile:2:the triple quotes are never closed")
+    test.assert_eq_str(parsed_kinds("FROM a\nTEMPLATE \"\"\"abc\ndef"),
+        "error:bad_modelfile:2:the triple quotes are never closed")
+    test.assert_eq_str(parsed_kinds("FROM a\nLICENSE \"\"\"abc\ndef"),
+        "error:bad_modelfile:2:the triple quotes are never closed")
+    test.assert_eq_str(parsed_kinds("FROM a\nMESSAGE user \"\"\"abc\ndef"),
+        "error:bad_modelfile:2:the triple quotes are never closed")
+
+@test
+fn test_a_modelfile_built_in_code_has_a_base_and_grows_by_one() [io]
+    let m = ollmodel.with_instruction(ollmodel.from("llama3"), OllSystem("x"))
+    test.assert(list.len(m.instructions) == 2)
+    test.assert_eq_str(ollmodel.base_of(m), "llama3")
+    test.case("the original is untouched")
+    test.assert(list.len(ollmodel.from("llama3").instructions) == 1)
+    test.case("a Modelfile with no FROM has no base")
+    test.assert_eq_str(ollmodel.base_of(OllModelfile { instructions: [OllSystem("x")] }), "")
+    test.assert_eq_str(ollmodel.base_of(OllModelfile { instructions: [] }), "")
+
+@test
+fn test_a_modelfile_is_written_so_that_it_reads_back_the_same() [io]
+    var m = ollmodel.from("llama3")
+    for i in [OllParameter("temperature", "0.7"), OllParameter("stop", "<end>"),
+              OllParameter("label", "two words"), OllTemplate("{{ .P }}"),
+              OllSystem("be brief\nand kind"), OllLicense("MIT"), OllAdapter("./lora"),
+              OllMessage("user", "hi"), OllMessage("assistant", "a\nb")]
+        m = ollmodel.with_instruction(m, i)
+    let text = rendered(m)
+    test.assert_eq_str(text,
+        "FROM llama3\nPARAMETER temperature 0.7\nPARAMETER stop \"<end>\"\nPARAMETER label \"two words\"\nTEMPLATE {{ .P }}\nSYSTEM \"\"\"be brief\nand kind\"\"\"\nLICENSE MIT\nADAPTER ./lora\nMESSAGE user hi\nMESSAGE assistant \"\"\"a\nb\"\"\"")
+    test.assert_eq_str(rendered(first_of(text)), text)
+
+    test.case("a text whose bare spelling would read back differently is quoted")
+    for t in [" lead", "trail ", "\"quoted\"", ""]
+        let one = ollmodel.with_instruction(ollmodel.from("a"), OllSystem(t))
+        test.assert_eq_str(rendered(one), "FROM a\nSYSTEM \"\"\"${t}\"\"\"")
+        test.assert_eq_str(rendered(first_of(rendered(one))), rendered(one))
+
+@test
+fn test_a_modelfile_that_cannot_be_written_is_refused_where_it_cannot() [io]
+    let from_a = ollmodel.from("a")
+    test.assert_eq_str(rendered(OllModelfile { instructions: [] }),
+        "error:bad_modelfile:1:the Modelfile has no FROM")
+    test.assert_eq_str(rendered(OllModelfile { instructions: [OllSystem("x"), OllFrom("a")] }),
+        "error:bad_modelfile:1:the Modelfile has no FROM")
+    test.assert_eq_str(rendered(ollmodel.from("")),
+        "error:bad_modelfile:1:FROM needs a one-line argument")
+    test.assert_eq_str(rendered(ollmodel.from("a\nb")),
+        "error:bad_modelfile:1:FROM needs a one-line argument")
+    test.assert_eq_str(rendered(ollmodel.with_instruction(from_a, OllAdapter("a\nb"))),
+        "error:bad_modelfile:2:ADAPTER needs a one-line argument")
+    test.assert_eq_str(rendered(ollmodel.with_instruction(from_a, OllTemplate("a\"\"\"b"))),
+        "error:bad_modelfile:2:TEMPLATE holds triple quotes, which cannot be quoted")
+    test.assert_eq_str(rendered(ollmodel.with_instruction(from_a, OllSystem("a\"\"\"b"))),
+        "error:bad_modelfile:2:SYSTEM holds triple quotes, which cannot be quoted")
+    test.assert_eq_str(rendered(ollmodel.with_instruction(from_a, OllLicense("a\"\"\"b"))),
+        "error:bad_modelfile:2:LICENSE holds triple quotes, which cannot be quoted")
+    test.assert_eq_str(rendered(ollmodel.with_instruction(from_a, OllParameter("", "v"))),
+        "error:bad_modelfile:2:parameter needs a name and a value")
+    test.assert_eq_str(rendered(ollmodel.with_instruction(from_a, OllParameter("n", ""))),
+        "error:bad_modelfile:2:parameter needs a name and a value")
+    test.assert_eq_str(rendered(ollmodel.with_instruction(from_a, OllParameter("a b", "v"))),
+        "error:bad_modelfile:2:parameter needs a name and a value")
+    test.assert_eq_str(rendered(ollmodel.with_instruction(from_a, OllParameter("n", "a\nb"))),
+        "error:bad_modelfile:2:a parameter value is one line without quotes")
+    test.assert_eq_str(rendered(ollmodel.with_instruction(from_a, OllParameter("n", "a\"b"))),
+        "error:bad_modelfile:2:a parameter value is one line without quotes")
+    test.assert_eq_str(rendered(ollmodel.with_instruction(from_a, OllMessage("", "x"))),
+        "error:bad_modelfile:2:message needs a role and a text")
+    test.assert_eq_str(rendered(ollmodel.with_instruction(from_a, OllMessage("a b", "x"))),
+        "error:bad_modelfile:2:message needs a role and a text")
+    test.assert_eq_str(rendered(ollmodel.with_instruction(from_a, OllMessage("user", ""))),
+        "error:bad_modelfile:2:message needs a role and a text")
+    test.assert_eq_str(rendered(ollmodel.with_instruction(from_a, OllMessage("user", "a\"\"\"b"))),
+        "error:bad_modelfile:2:MESSAGE holds triple quotes, which cannot be quoted")
+
+@test
+fn test_feeding_after_a_take_does_not_replay_what_was_taken() [io]
+    match ollnd.feed(ollnd.reader(), chunk("{\"a\":1}\n{\"b"))
+        Err(_) => test.fail("refused")
+        Ok(s)  =>
+            match s.line
+                None    => test.fail("no first line")
+                Some(l) => test.assert_eq_str(l, "{\"a\":1}")
+            test.assert(ollnd.pending_len(s.reader) == 3)
+            match ollnd.feed(s.reader, chunk("\":2}\n"))
+                Err(_) => test.fail("refused")
+                Ok(t)  =>
+                    match t.line
+                        None    => test.fail("no second line")
+                        Some(l) => test.assert_eq_str(l, "{\"b\":2}")
+                    test.assert(ollnd.pending_len(t.reader) == 0)

@@ -1,8 +1,6 @@
 // ollnd.nv — the newline-delimited JSON reader, which is what this
 // server streams instead of server-sent events.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[]` throughout, feed and drain, with the loop in the host.
 //
 // **THE SAME SERVER, TWO FRAMINGS, AND THAT IS WHERE THIS PACKAGE AND
@@ -43,7 +41,12 @@
 
 use std.bytes
 use std.json
+use std.list
+use std.str
 use ollfault
+
+// The default limit on one object, in bytes.
+const DEFAULT_MAX_OBJECT = 1048576
 
 // The reader between "some bytes turned up" and "here is an object".
 //
@@ -64,6 +67,17 @@ pub struct OllNdStep
     // anything else — and because a test asserts an exact line.
     line: ?Str
 
+// The bytes `lo` up to `hi` of a buffer as text.
+fn text_of(bs: [u8], lo: Int, hi: Int) -> Str
+    var wide: [Int] = []
+    for i in lo..hi
+        list.push(wide, bs[i] as Int)
+    bytes.to_str(bytes.from_byte_list(wide))
+
+// The refusal for an object longer than the limit.
+fn too_large(limit: Int) -> OllFault
+    OllMalformedReply("object of at most ${limit} bytes: the line is longer")
+
 // A reader with the default object limit.
 //
 // ```novo
@@ -73,7 +87,7 @@ pub struct OllNdStep
 //     println("${ollnd.reader().max_object}")
 // ```
 pub fn reader() -> OllNdReader []
-    todo("ollama-nv.ollnd.reader")
+    reader_with(DEFAULT_MAX_OBJECT)
 
 // A reader that refuses an object larger than `max_object` bytes.
 //
@@ -90,7 +104,7 @@ pub fn reader() -> OllNdReader []
 //     // : 262144
 // ```
 pub fn reader_with(max_object: Int) -> OllNdReader []
-    todo("ollama-nv.ollnd.reader_with")
+    OllNdReader { pending: [], offset: 0, max_object: max_object }
 
 // Feed bytes, and take the first object they completed.
 //
@@ -107,7 +121,12 @@ pub fn reader_with(max_object: Int) -> OllNdReader []
 //         Err(_) => println("refused")
 // ```
 pub fn feed(r: OllNdReader, data: [u8]) -> Result<OllNdStep, OllFault> []
-    todo("ollama-nv.ollnd.feed")
+    var joined: [u8] = []
+    for i in r.offset..list.len(r.pending)
+        list.push(joined, r.pending[i])
+    for b in data
+        list.push(joined, b)
+    take(OllNdReader { pending: joined, offset: 0, max_object: r.max_object })
 
 // Take the next object out of what has already been fed.
 //
@@ -120,7 +139,28 @@ pub fn feed(r: OllNdReader, data: [u8]) -> Result<OllNdStep, OllFault> []
 //         Err(_) => println("refused")
 // ```
 pub fn take(r: OllNdReader) -> Result<OllNdStep, OllFault> []
-    todo("ollama-nv.ollnd.take")
+    let n = list.len(r.pending)
+    var start = r.offset
+    var i = r.offset
+    while i < n
+        if r.pending[i] == 10
+            var end = i
+            if end > start and r.pending[end - 1] == 13
+                end = end - 1
+            if end - start > r.max_object
+                return Err(too_large(r.max_object))
+            let text = text_of(r.pending, start, end)
+            start = i + 1
+            if str.trim(text) != ""
+                let next = OllNdReader { pending: r.pending, offset: start,
+                                         max_object: r.max_object }
+                return Ok(OllNdStep { reader: next, line: Some(text) })
+        i = i + 1
+    if n - start > r.max_object
+        return Err(too_large(r.max_object))
+    Ok(OllNdStep { reader: OllNdReader { pending: r.pending, offset: start,
+                                         max_object: r.max_object },
+                   line: None })
 
 // How many fed bytes have not yet made an object.
 //
@@ -135,7 +175,7 @@ pub fn take(r: OllNdReader) -> Result<OllNdStep, OllFault> []
 //     // : 0
 // ```
 pub fn pending_len(r: OllNdReader) -> Int []
-    todo("ollama-nv.ollnd.pending_len")
+    list.len(r.pending) - r.offset
 
 // One line parsed as a JSON value.
 //
@@ -149,7 +189,13 @@ pub fn pending_len(r: OllNdReader) -> Int []
 //     // : object
 // ```
 pub fn parse(line: Str) -> Result<JsonValueH, OllFault> []
-    todo("ollama-nv.ollnd.parse")
+    match json.parse(str.trim(line))
+        Some(v) =>
+            if json.type_of(v) == "object"
+                Ok(v)
+            else
+                Err(OllMalformedReply("JSON object on the line"))
+        None    => Err(OllMalformedReply("JSON object on the line"))
 
 // Whether a line is this server's in-band error object.
 //
@@ -168,7 +214,9 @@ pub fn parse(line: Str) -> Result<JsonValueH, OllFault> []
 //     // : true
 // ```
 pub fn is_error(line: Str) -> Bool []
-    todo("ollama-nv.ollnd.is_error")
+    match error_of(line)
+        Some(_) => true
+        None    => false
 
 // The fault an in-band error line carries.
 //
@@ -182,7 +230,15 @@ pub fn is_error(line: Str) -> Bool []
 //     // : a failure inside a 200
 // ```
 pub fn error_of(line: Str) -> ?OllFault []
-    todo("ollama-nv.ollnd.error_of")
+    match parse(line)
+        Err(_) => None
+        Ok(v)  =>
+            match json.get(v, "error")
+                None    => None
+                Some(e) =>
+                    match json.to_str(e)
+                        Some(text) => Some(OllStreamError(text))
+                        None       => Some(OllStreamError(json.stringify(e)))
 
 // Whether a line is the stream's terminator — `"done": true`.
 //
@@ -198,7 +254,13 @@ pub fn error_of(line: Str) -> ?OllFault []
 //     // : true
 // ```
 pub fn is_done(line: Str) -> Bool []
-    todo("ollama-nv.ollnd.is_done")
+    match parse(line)
+        Err(_) => false
+        Ok(v)  => json.get_bool(v, "done") ?? false
+
+// What remains in a reader, unterminated.
+fn tail_of(r: OllNdReader) -> Str
+    text_of(r.pending, r.offset, list.len(r.pending))
 
 // Every whole object in a buffer that already holds all of them.
 //
@@ -215,4 +277,17 @@ pub fn is_done(line: Str) -> Bool []
 //     // : 0
 // ```
 pub fn lines_of(buf: [u8]) -> Result<[Str], OllFault> []
-    todo("ollama-nv.ollnd.lines_of")
+    var out: [Str] = []
+    let rd = reader_with(list.len(buf) + 1)
+    var step = feed(rd, buf)!
+    loop
+        match step.line
+            None    =>
+                break
+            Some(l) =>
+                list.push(out, l)
+                step = take(step.reader)!
+    let tail = tail_of(step.reader)
+    if str.trim(tail) != ""
+        list.push(out, tail)
+    Ok(out)

@@ -1,0 +1,511 @@
+// ollama_gen_edge_tests.nv — the request bodies, the reply decoders and
+// the arithmetic of `ollgen` and `ollembed`, written out in full.
+//
+// Each expected body is the text the server's documented request takes,
+// member by member and in the order this package writes them.
+
+use std.test
+use std.json
+use std.list
+use std.math
+use llmcreply
+use ollembed
+use ollfault
+use ollgen
+use promptmsg
+
+fn kind(f: OllFault) -> Str
+    match f
+        OllBadRequest(w)      => "bad_request:${w}"
+        OllStreamError(w)     => "stream_error:${w}"
+        OllStreamTruncated(n) => "truncated:${n}"
+        OllMalformedReply(w)  => "malformed:${w}"
+        OllBadModelName(n)    => "bad_name:${n}"
+        _                     => "other"
+
+fn body_of(r: Result<JsonValueH, OllFault>) -> Str
+    match r
+        Ok(v)  => json.stringify(v)
+        Err(f) => "error:${kind(f)}"
+
+fn full_options() -> OllOptions
+    OllOptions { num_ctx: 4096, num_predict: -2, temperature: 0.0, top_p: 0.9, top_k: 40,
+                 min_p: 0.05, repeat_penalty: 1.1, repeat_last_n: 64, mirostat: 0,
+                 mirostat_tau: 5.5, mirostat_eta: 0.25, seed: 7, stop: ["a", "b"],
+                 num_gpu: 33, num_thread: 8 }
+
+fn reply_text(body: Str) -> Str
+    match ollgen.decode_reply(body)
+        Ok(r)  => r.text
+        Err(f) => "error:${kind(f)}"
+
+fn done_name(d: OllDone) -> Str
+    match d
+        OllDoneStop     => "stop"
+        OllDoneLength   => "length"
+        OllDoneLoad     => "load"
+        OllDoneUnload   => "unload"
+        OllDoneOther(r) => "other:${r}"
+
+fn reply_done(body: Str) -> Str
+    match ollgen.decode_reply(body)
+        Ok(r)  => done_name(r.done)
+        Err(f) => "error:${kind(f)}"
+
+fn chunk_text(line: Str) -> Str
+    match ollgen.chunk_of(line)
+        Ok(c)  => "${c.delta}|${c.done}|${done_name(c.done_reason)}"
+        Err(f) => "error:${kind(f)}"
+
+fn embed_kind(body: Str) -> Str
+    match ollembed.decode(body)
+        Ok(e)  => "ok:${list.len(e.vectors)}"
+        Err(f) => "error:${kind(f)}"
+
+fn checked(g: OllGenerate, limit: Int) -> Str
+    match ollgen.check(g, limit)
+        Ok(n)  => "ok:${n}"
+        Err(f) => "error:${kind(f)}"
+
+fn gen_all(g: OllGenerate) -> OllGenerate
+    OllGenerate { model: g.model, prompt_text: g.prompt_text, suffix: "end", sys_prompt: "be brief",
+                  images: ["QUJD", "REVG"], raw: true, format: OllFormatJson,
+                  options: g.options, keep_alive: OllKeepSeconds(30), context: [1, 2] }
+
+// ── residency and options ───────────────────────────────────────────
+
+@test
+fn test_the_residency_has_a_value_for_each_setting() [io]
+    test.assert_eq_str(ollgen.keep_alive_value(OllKeepDefault), "")
+    test.assert_eq_str(ollgen.keep_alive_value(OllKeepSeconds(0)), "0")
+    test.assert_eq_str(ollgen.keep_alive_value(OllKeepSeconds(90)), "90")
+
+@test
+fn test_every_unset_option_is_the_unset_value_of_its_kind() [io]
+    let o = ollgen.options()
+    test.assert(o.num_ctx == -1 and o.num_predict == -1 and o.top_k == -1)
+    test.assert(o.repeat_last_n == -1 and o.mirostat == -1 and o.seed == -1)
+    test.assert(o.num_gpu == -1 and o.num_thread == -1)
+    test.assert(o.temperature == -1.0 and o.top_p == -1.0 and o.min_p == -1.0)
+    test.assert(o.repeat_penalty == -1.0 and o.mirostat_tau == -1.0 and o.mirostat_eta == -1.0)
+    test.assert(list.len(o.stop) == 0)
+
+@test
+fn test_each_builder_changes_its_own_field_and_no_other() [io]
+    let base = full_options()
+    let a = ollgen.with_num_ctx(base, 1)
+    test.assert(a.num_ctx == 1 and a.num_predict == -2 and a.temperature == 0.0)
+    test.assert(a.seed == 7 and a.num_gpu == 33 and a.top_k == 40 and list.len(a.stop) == 2)
+    let b = ollgen.with_num_predict(base, 2)
+    test.assert(b.num_predict == 2 and b.num_ctx == 4096 and b.temperature == 0.0)
+    test.assert(b.seed == 7 and b.num_gpu == 33)
+    let c = ollgen.with_temperature(base, 0.5)
+    test.assert(c.temperature == 0.5 and c.num_ctx == 4096 and c.num_predict == -2)
+    test.assert(c.seed == 7 and c.num_gpu == 33)
+    let d = ollgen.with_seed(base, 3)
+    test.assert(d.seed == 3 and d.num_ctx == 4096 and d.num_predict == -2)
+    test.assert(d.temperature == 0.0 and d.num_gpu == 33)
+    let e = ollgen.with_num_gpu(base, 4)
+    test.assert(e.num_gpu == 4 and e.num_ctx == 4096 and e.num_predict == -2)
+    test.assert(e.temperature == 0.0 and e.seed == 7)
+    test.assert(e.top_p == 0.9 and e.min_p == 0.05 and e.repeat_penalty == 1.1)
+    test.assert(e.repeat_last_n == 64 and e.mirostat == 0 and e.mirostat_tau == 5.5)
+    test.assert(e.mirostat_eta == 0.25 and e.num_thread == 8)
+
+@test
+fn test_the_options_object_holds_what_was_set_and_a_set_zero_is_a_setting() [io]
+    test.assert_eq_str(json.stringify(ollgen.encode_options(full_options())),
+        "{\"num_ctx\":4096,\"num_predict\":-2,\"temperature\":0.0,\"top_p\":0.9,\"top_k\":40,\"min_p\":0.05,\"repeat_penalty\":1.1,\"repeat_last_n\":64,\"mirostat\":0,\"mirostat_tau\":5.5,\"mirostat_eta\":0.25,\"seed\":7,\"stop\":[\"a\",\"b\"],\"num_gpu\":33,\"num_thread\":8}")
+    test.case("one setting and nothing else")
+    test.assert_eq_str(json.stringify(ollgen.encode_options(ollgen.with_seed(ollgen.options(), 0))),
+        "{\"seed\":0}")
+    test.assert_eq_str(json.stringify(ollgen.encode_options(ollgen.with_temperature(ollgen.options(), 0.0))),
+        "{\"temperature\":0.0}")
+
+// ── generate and chat bodies ────────────────────────────────────────
+
+@test
+fn test_a_generate_body_is_the_three_members_a_bare_request_needs() [io]
+    test.assert_eq_str(body_of(ollgen.encode_generate(ollgen.generate("llama3", "hi"), false)),
+        "{\"model\":\"llama3\",\"prompt\":\"hi\",\"stream\":false}")
+    test.assert_eq_str(body_of(ollgen.encode_generate(ollgen.generate("llama3", "hi"), true)),
+        "{\"model\":\"llama3\",\"prompt\":\"hi\",\"stream\":true}")
+    test.case("an empty prompt is a request, and is how a model is loaded")
+    test.assert_eq_str(body_of(ollgen.encode_generate(ollgen.generate("llama3", ""), false)),
+        "{\"model\":\"llama3\",\"prompt\":\"\",\"stream\":false}")
+
+@test
+fn test_a_generate_body_carries_every_member_that_was_set() [io]
+    let g = gen_all(ollgen.with_options(ollgen.generate("llama3", "hi"),
+                                         ollgen.with_num_ctx(ollgen.options(), 2048)))
+    test.assert_eq_str(body_of(ollgen.encode_generate(g, false)),
+        "{\"model\":\"llama3\",\"prompt\":\"hi\",\"stream\":false,\"suffix\":\"end\",\"system\":\"be brief\",\"images\":[\"QUJD\",\"REVG\"],\"raw\":true,\"context\":[1,2],\"format\":\"json\",\"options\":{\"num_ctx\":2048},\"keep_alive\":30}")
+
+@test
+fn test_a_format_is_a_word_or_a_schema_and_a_residency_is_a_number() [io]
+    let schema = json.object([("type", json.string("object"))])
+    let base = ollgen.generate("m", "p")
+    let with_schema = OllGenerate { model: base.model, prompt_text: base.prompt_text, suffix: "",
+                                    sys_prompt: "", images: [], raw: false,
+                                    format: OllFormatSchema(schema), options: base.options,
+                                    keep_alive: OllKeepForever, context: [] }
+    test.assert_eq_str(body_of(ollgen.encode_generate(with_schema, false)),
+        "{\"model\":\"m\",\"prompt\":\"p\",\"stream\":false,\"format\":{\"type\":\"object\"},\"keep_alive\":-1}")
+    test.assert_eq_str(body_of(ollgen.encode_generate(
+        ollgen.with_keep_alive(base, OllKeepNone), false)),
+        "{\"model\":\"m\",\"prompt\":\"p\",\"stream\":false,\"keep_alive\":0}")
+    test.assert_eq_str(body_of(ollgen.encode_generate(
+        ollgen.with_keep_alive(base, OllKeepDefault), false)),
+        "{\"model\":\"m\",\"prompt\":\"p\",\"stream\":false}")
+    test.assert_eq_str(body_of(ollgen.encode_generate(ollgen.raw(base), false)),
+        "{\"model\":\"m\",\"prompt\":\"p\",\"stream\":false,\"raw\":true}")
+    test.assert_eq_str(body_of(ollgen.encode_generate(ollgen.with_context(base, [9]), false)),
+        "{\"model\":\"m\",\"prompt\":\"p\",\"stream\":false,\"context\":[9]}")
+
+@test
+fn test_a_generate_builder_changes_its_own_field_and_no_other() [io]
+    let g = gen_all(ollgen.generate("m", "p"))
+    let a = ollgen.with_keep_alive(g, OllKeepNone)
+    test.assert(a.raw and a.suffix == "end" and list.len(a.context) == 2)
+    let b = ollgen.with_context(g, [])
+    test.assert(b.raw and ollgen.keep_alive_value(b.keep_alive) == "30" and list.len(b.context) == 0)
+    let c = ollgen.raw(OllGenerate { model: "m", prompt_text: "p", suffix: "", sys_prompt: "s",
+                                     images: ["i"], raw: false, format: OllFormatText,
+                                     options: ollgen.options(), keep_alive: OllKeepForever,
+                                     context: [4] })
+    test.assert(c.raw and c.sys_prompt == "s" and list.len(c.images) == 1 and c.context[0] == 4)
+    test.assert(ollgen.keep_alive_value(c.keep_alive) == "-1")
+    let d = ollgen.with_options(g, ollgen.with_seed(ollgen.options(), 5))
+    test.assert(d.options.seed == 5 and d.raw and list.len(d.context) == 2)
+
+@test
+fn test_a_request_naming_no_model_is_refused_before_it_is_sent() [io]
+    test.assert_eq_str(body_of(ollgen.encode_generate(ollgen.generate("a b", "p"), false)),
+        "error:bad_name:a b")
+    test.assert_eq_str(body_of(ollgen.encode_chat(ollgen.chat("", promptmsg.empty_convo()), false)),
+        "error:bad_name:")
+    test.assert_eq_str(checked(ollgen.generate("a b", "p"), -1), "error:bad_name:a b")
+
+@test
+fn test_a_chat_body_carries_the_conversation_the_tools_and_the_images() [io]
+    let c = promptmsg.convo([promptmsg.system_message("be brief"), promptmsg.user("hi")])
+    test.assert_eq_str(body_of(ollgen.encode_chat(ollgen.chat("llama3", c), false)),
+        "{\"model\":\"llama3\",\"messages\":[{\"role\":\"system\",\"content\":\"be brief\"},{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}")
+
+    test.case("a tool call and its result, and tools, a format, options and a residency")
+    let call = PromptMessage { role: PromptAssistant, text: "{\"city\":\"Oslo\"}", name: "weather",
+                               call_id: "c1" }
+    let broken = PromptMessage { role: PromptAssistant, text: "{\"city\":", name: "weather",
+                                 call_id: "c2" }
+    let convo = promptmsg.convo([promptmsg.user("w?"), call, broken,
+                                 promptmsg.tool_result("weather", "c1", "sunny"),
+                                 promptmsg.tool_result("", "c2", "none"),
+                                 promptmsg.assistant("ok")])
+    let tool = json.object([("type", json.string("function"))])
+    let chat = OllChat { model: "llama3", convo: convo, images: [], tools: [tool],
+                         format: OllFormatJson,
+                         options: ollgen.with_seed(ollgen.options(), 1),
+                         keep_alive: OllKeepForever }
+    test.assert_eq_str(body_of(ollgen.encode_chat(chat, true)),
+        "{\"model\":\"llama3\",\"messages\":[{\"role\":\"user\",\"content\":\"w?\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"weather\",\"arguments\":{\"city\":\"Oslo\"}}}]},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"weather\",\"arguments\":{}}}]},{\"role\":\"tool\",\"content\":\"sunny\",\"tool_name\":\"weather\"},{\"role\":\"tool\",\"content\":\"none\"},{\"role\":\"assistant\",\"content\":\"ok\"}],\"stream\":true,\"tools\":[{\"type\":\"function\"}],\"format\":\"json\",\"options\":{\"seed\":1},\"keep_alive\":-1}")
+
+@test
+fn test_images_ride_on_the_last_user_turn_only() [io]
+    let c = promptmsg.convo([promptmsg.user("first"), promptmsg.assistant("a"),
+                             promptmsg.user("second")])
+    let chat = OllChat { model: "m", convo: c, images: ["QUJD"], tools: [],
+                         format: OllFormatText, options: ollgen.options(),
+                         keep_alive: OllKeepDefault }
+    test.assert_eq_str(body_of(ollgen.encode_chat(chat, false)),
+        "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"first\"},{\"role\":\"assistant\",\"content\":\"a\"},{\"role\":\"user\",\"content\":\"second\",\"images\":[\"QUJD\"]}],\"stream\":false}")
+    test.case("images with no user turn to carry them are refused")
+    let lone = OllChat { model: "m", convo: promptmsg.convo([promptmsg.assistant("a")]),
+                         images: ["QUJD"], tools: [], format: OllFormatText,
+                         options: ollgen.options(), keep_alive: OllKeepDefault }
+    test.assert_eq_str(body_of(ollgen.encode_chat(lone, false)),
+        "error:bad_request:images need a user message to attach to")
+
+@test
+fn test_a_chat_builder_changes_its_own_field_and_no_other() [io]
+    let tool = json.object([])
+    let base = OllChat { model: "m", convo: promptmsg.empty_convo(), images: ["i"], tools: [],
+                         format: OllFormatJson, options: ollgen.options(),
+                         keep_alive: OllKeepForever }
+    let a = ollgen.chat_with_options(base, ollgen.with_seed(ollgen.options(), 5))
+    test.assert(a.options.seed == 5 and list.len(a.images) == 1 and list.len(a.tools) == 0)
+    test.assert(ollgen.keep_alive_value(a.keep_alive) == "-1" and a.model == "m")
+    let b = ollgen.chat_with_tools(base, [tool])
+    test.assert(list.len(b.tools) == 1 and b.options.seed == -1 and list.len(b.images) == 1)
+    test.assert(ollgen.keep_alive_value(b.keep_alive) == "-1")
+    let fresh = ollgen.chat("m", promptmsg.empty_convo())
+    test.assert(list.len(fresh.images) == 0 and list.len(fresh.tools) == 0)
+    test.assert(ollgen.keep_alive_value(fresh.keep_alive) == "" and fresh.options.num_ctx == -1)
+
+// ── checks ──────────────────────────────────────────────────────────
+
+@test
+fn test_a_request_is_checked_against_the_limit_and_against_itself() [io]
+    let g = ollgen.generate("llama3", "hi")
+    test.assert_eq_str(checked(g, -1), "ok:-1")
+    test.assert_eq_str(checked(ollgen.with_options(g, ollgen.with_num_ctx(ollgen.options(), 9999999)), -1),
+        "ok:9999999")
+    test.assert_eq_str(checked(ollgen.with_options(g, ollgen.with_num_ctx(ollgen.options(), 8192)), 8192),
+        "ok:8192")
+    test.assert_eq_str(checked(ollgen.with_options(g, ollgen.with_num_ctx(ollgen.options(), 8193)), 8192),
+        "error:bad_request:num_ctx 8193 is above the model's context length 8192, and the server would not honour it")
+    test.case("a limit of zero is no limit")
+    test.assert_eq_str(checked(ollgen.with_options(g, ollgen.with_num_ctx(ollgen.options(), 8193)), 0),
+        "ok:8193")
+    test.assert_eq_str(checked(gen_all(g), -1),
+        "error:bad_request:a raw request is not templated, so it has no place for a system prompt")
+    let raw_only = ollgen.raw(g)
+    test.assert_eq_str(checked(raw_only, -1), "ok:-1")
+
+// ── replies and streams ─────────────────────────────────────────────
+
+@test
+fn test_a_buffered_reply_is_read_for_every_member_it_carries() [io]
+    let body = "{\"model\":\"llama3\",\"created_at\":\"2026-09-01T10:00:00Z\",\"response\":\"blue\",\"done\":true,\"done_reason\":\"length\",\"context\":[1,\"x\",3],\"total_duration\":9,\"load_duration\":8,\"prompt_eval_count\":7,\"prompt_eval_duration\":6,\"eval_count\":5,\"eval_duration\":4}"
+    match ollgen.decode_reply(body)
+        Err(_) => test.fail("refused")
+        Ok(r)  =>
+            test.assert_eq_str(r.model, "llama3")
+            test.assert_eq_str(r.created_at, "2026-09-01T10:00:00Z")
+            test.assert_eq_str(r.text, "blue")
+            test.assert_eq_str(done_name(r.done), "length")
+            test.assert(list.len(r.context) == 2 and r.context[1] == 3)
+            test.assert(r.timings.total_duration_ns == 9 and r.timings.load_duration_ns == 8)
+            test.assert(r.timings.prompt_eval_count == 7 and r.timings.prompt_eval_duration_ns == 6)
+            test.assert(r.timings.eval_count == 5 and r.timings.eval_duration_ns == 4)
+
+@test
+fn test_a_chat_reply_has_its_text_in_the_message_and_its_calls_beside_it() [io]
+    let body = "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"hi\",\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":{\"a\":1}}}]},\"done\":true,\"done_reason\":\"stop\"}"
+    match ollgen.decode_reply(body)
+        Err(_) => test.fail("refused")
+        Ok(r)  =>
+            test.assert_eq_str(r.text, "hi")
+            test.assert(list.len(r.tool_calls) == 1)
+    test.case("a message with no calls, no message at all")
+    test.assert_eq_str(reply_text("{\"message\":{\"content\":\"x\"},\"done\":true}"), "x")
+    test.assert_eq_str(reply_text("{\"message\":{\"role\":\"assistant\"},\"done\":true}"), "")
+    test.assert_eq_str(reply_text("{\"done\":true}"), "")
+
+@test
+fn test_a_reply_that_is_not_a_finished_reply_is_refused() [io]
+    test.assert_eq_str(reply_text("{\"response\":\"x\",\"done\":false}"), "error:malformed:done: true")
+    test.assert_eq_str(reply_text("{\"response\":\"x\"}"), "error:malformed:done: true")
+    test.assert_eq_str(reply_text("{\"error\":\"model not found\"}"), "error:stream_error:model not found")
+    test.assert_eq_str(reply_text("nope"), "error:malformed:JSON object on the line")
+
+@test
+fn test_every_spelling_of_why_a_reply_stopped_is_read() [io]
+    test.assert_eq_str(reply_done("{\"done\":true}"), "stop")
+    test.assert_eq_str(reply_done("{\"done\":true,\"done_reason\":\"stop\"}"), "stop")
+    test.assert_eq_str(reply_done("{\"done\":true,\"done_reason\":\"length\"}"), "length")
+    test.assert_eq_str(reply_done("{\"done\":true,\"done_reason\":\"load\"}"), "load")
+    test.assert_eq_str(reply_done("{\"done\":true,\"done_reason\":\"unload\"}"), "unload")
+    test.assert_eq_str(reply_done("{\"done\":true,\"done_reason\":\"cancelled\"}"), "other:cancelled")
+
+@test
+fn test_whether_a_reply_is_whole_depends_on_why_it_stopped() [io]
+    test.assert(ollgen.is_complete(OllDoneStop))
+    test.assert(ollgen.is_complete(OllDoneLoad))
+    test.assert(ollgen.is_complete(OllDoneUnload))
+    test.assert(not ollgen.is_complete(OllDoneLength))
+    test.assert(not ollgen.is_complete(OllDoneOther("cancelled")))
+
+@test
+fn test_a_streamed_object_is_a_delta_and_only_the_last_says_why() [io]
+    test.assert_eq_str(chunk_text("{\"response\":\"The \",\"done\":false}"), "The |false|stop")
+    test.assert_eq_str(chunk_text("{\"message\":{\"content\":\"hi\"},\"done\":false}"), "hi|false|stop")
+    test.assert_eq_str(chunk_text("{\"done\":false,\"done_reason\":\"length\"}"), "|false|stop")
+    test.assert_eq_str(chunk_text("{\"response\":\"\",\"done\":true,\"done_reason\":\"length\"}"), "|true|length")
+    test.assert_eq_str(chunk_text("{\"response\":\"\",\"done\":true}"), "|true|stop")
+    test.assert_eq_str(chunk_text("{\"error\":\"boom\"}"), "error:stream_error:boom")
+    test.assert_eq_str(chunk_text("nope"), "error:malformed:JSON object on the line")
+    test.assert_eq_str(chunk_text("{\"response\":\"x\"}"), "x|false|stop")
+
+@test
+fn test_a_stream_folds_to_the_reply_its_last_object_completes() [io]
+    var s = ollgen.stream()
+    test.assert(s.objects_seen == 0)
+    for line in ["{\"response\":\"The \",\"done\":false}", "{\"response\":\"sky\",\"done\":false}",
+                 "{\"response\":\"\",\"done\":true,\"done_reason\":\"length\",\"context\":[4,5],\"eval_count\":2,\"eval_duration\":1000000000}"]
+        match ollgen.chunk_of(line)
+            Err(_) => test.fail("refused")
+            Ok(c)  =>
+                s = ollgen.apply(s, c)
+    test.assert(s.objects_seen == 3)
+    test.assert(s.finished)
+    match ollgen.finish(s)
+        Err(_) => test.fail("truncated")
+        Ok(r)  =>
+            test.assert_eq_str(r.text, "The sky")
+            test.assert_eq_str(done_name(r.done), "length")
+            test.assert(list.len(r.context) == 2 and r.context[0] == 4)
+            test.assert(r.timings.eval_count == 2)
+            test.assert_approx(ollgen.eval_rate(r.timings), 2.0, 0.0000001)
+
+@test
+fn test_a_stream_that_stopped_short_says_how_far_it_got() [io]
+    var s = ollgen.stream()
+    match ollgen.chunk_of("{\"response\":\"a\",\"done\":false}")
+        Err(_) => test.fail("refused")
+        Ok(c)  =>
+            s = ollgen.apply(s, c)
+    match ollgen.chunk_of("{\"response\":\"b\",\"done\":false}")
+        Err(_) => test.fail("refused")
+        Ok(c)  =>
+            s = ollgen.apply(s, c)
+    match ollgen.finish(s)
+        Ok(_)  => test.fail("finished")
+        Err(f) => test.assert_eq_str(kind(f), "truncated:2")
+    test.case("the partial reply still reads")
+    let p = ollgen.partial(s)
+    test.assert_eq_str(p.text, "ab")
+    test.assert_eq_str(done_name(p.done), "stop")
+    test.assert_eq_str(p.model, "")
+
+// ── rates ───────────────────────────────────────────────────────────
+
+@test
+fn test_a_rate_is_tokens_over_seconds_and_zero_where_either_is_not_positive() [io]
+    let t = OllTimings { total_duration_ns: 0, load_duration_ns: 0, prompt_eval_count: 26,
+                         prompt_eval_duration_ns: 300000000, eval_count: 290,
+                         eval_duration_ns: 3600000000 }
+    test.assert_approx(ollgen.eval_rate(t), 80.5555555, 0.0001)
+    test.assert_approx(ollgen.prompt_rate(t), 86.6666666, 0.0001)
+    let none = OllTimings { total_duration_ns: 0, load_duration_ns: 0, prompt_eval_count: 5,
+                            prompt_eval_duration_ns: 0, eval_count: 0, eval_duration_ns: 5 }
+    test.assert(ollgen.eval_rate(none) == 0.0)
+    test.assert(ollgen.prompt_rate(none) == 0.0)
+
+// ── crossing to llm-client-nv ───────────────────────────────────────
+
+@test
+fn test_a_reply_crosses_with_its_stop_its_calls_and_its_token_counts() [io]
+    let body = "{\"model\":\"m\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"abc\",\"function\":{\"name\":\"f\",\"arguments\":{\"a\":1}}},{\"function\":{\"name\":\"g\",\"arguments\":\"{\\\"b\\\":2}\"}},{\"function\":{\"name\":\"h\"}},{}]},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":11,\"eval_count\":3}"
+    match ollgen.decode_reply(body)
+        Err(_) => test.fail("refused")
+        Ok(r)  =>
+            let calls = ollgen.to_llmc_calls(r)
+            test.assert(list.len(calls) == 4)
+            test.assert_eq_str(calls[0].id, "abc")
+            test.assert_eq_str(calls[0].name, "f")
+            test.assert_eq_str(calls[0].arguments, "{\"a\":1}")
+            test.assert_eq_str(calls[1].id, "call_1")
+            test.assert_eq_str(calls[1].arguments, "{\"b\":2}")
+            test.assert_eq_str(calls[2].arguments, "{}")
+            test.assert_eq_str(calls[3].name, "")
+            let x = ollgen.to_llmc_reply(r)
+            test.assert(x.stop == LlmcStopToolUse)
+            test.assert(x.usage.input_tokens == 11 and x.usage.output_tokens == 3)
+            test.assert(x.usage.cached_input_tokens == 0 and x.usage.reasoning_tokens == 0)
+            test.assert_eq_str(x.model, "m")
+            test.assert(list.len(x.tool_calls) == 4)
+
+@test
+fn test_the_stop_reason_maps_and_a_plain_stop_is_an_end() [io]
+    let plain = OllReply { model: "m", created_at: "", text: "hi", done: OllDoneStop,
+                           tool_calls: [], context: [], timings: ollgen.no_timings() }
+    test.assert(ollgen.to_llmc_reply(plain).stop == LlmcStopEnd)
+    test.assert_eq_str(ollgen.to_llmc_reply(plain).text, "hi")
+    let cut = OllReply { model: "m", created_at: "", text: "hi", done: OllDoneLength,
+                         tool_calls: [], context: [], timings: ollgen.no_timings() }
+    test.assert(ollgen.to_llmc_reply(cut).stop == LlmcStopMaxTokens)
+    let odd = OllReply { model: "m", created_at: "", text: "hi", done: OllDoneOther("x"),
+                         tool_calls: [], context: [], timings: ollgen.no_timings() }
+    test.assert(ollgen.to_llmc_reply(odd).stop == LlmcStopOther("x"))
+    let load = OllReply { model: "m", created_at: "", text: "", done: OllDoneLoad,
+                          tool_calls: [], context: [], timings: ollgen.no_timings() }
+    test.assert(ollgen.to_llmc_reply(load).stop == LlmcStopEnd)
+
+// ── embeddings ──────────────────────────────────────────────────────
+
+@test
+fn test_an_embedding_request_is_one_prompt_or_an_array_of_inputs() [io]
+    test.assert_eq_str(body_of(ollembed.encode(ollembed.embed("nomic-embed-text", "hi"))),
+        "{\"model\":\"nomic-embed-text\",\"prompt\":\"hi\"}")
+    test.assert_eq_str(body_of(ollembed.encode(ollembed.embed_many("nomic-embed-text", ["a", "b"]))),
+        "{\"model\":\"nomic-embed-text\",\"input\":[\"a\",\"b\"],\"truncate\":true}")
+    test.assert(ollembed.embed("m", "t").truncate)
+    test.assert(not ollembed.embed("m", "t").batch)
+    test.assert(ollembed.embed_many("m", ["t"]).batch)
+    test.assert_eq_str(ollembed.path_of(ollembed.embed("m", "t")), "/api/embeddings")
+
+@test
+fn test_an_embedding_request_carries_its_options_and_its_residency() [io]
+    let base = OllEmbedRequest { model: "m", inputs: ["a"], batch: true, truncate: false,
+                                 keep_alive: OllKeepDefault,
+                                 options: ollgen.with_num_ctx(ollgen.options(), 512) }
+    test.assert_eq_str(body_of(ollembed.encode(base)),
+        "{\"model\":\"m\",\"input\":[\"a\"],\"truncate\":false,\"options\":{\"num_ctx\":512}}")
+    for pair in [(OllKeepForever, "-1"), (OllKeepNone, "0"), (OllKeepSeconds(45), "45")]
+        let r = ollembed.with_keep_alive(base, pair.0)
+        test.assert_eq_str(body_of(ollembed.encode(r)),
+            "{\"model\":\"m\",\"input\":[\"a\"],\"truncate\":false,\"options\":{\"num_ctx\":512},\"keep_alive\":${pair.1}}")
+    let moved = ollembed.with_keep_alive(base, OllKeepForever)
+    test.assert(not moved.truncate and moved.batch and moved.model == "m")
+    test.assert(moved.options.num_ctx == 512 and list.len(moved.inputs) == 1)
+
+@test
+fn test_an_embedding_request_that_cannot_be_sent_is_refused() [io]
+    test.assert_eq_str(body_of(ollembed.encode(ollembed.embed("a b", "t"))), "error:bad_name:a b")
+    test.assert_eq_str(body_of(ollembed.encode(ollembed.embed_many("m", []))),
+        "error:bad_request:an embedding request needs at least one input")
+    let two = OllEmbedRequest { model: "m", inputs: ["a", "b"], batch: false, truncate: true,
+                                keep_alive: OllKeepDefault, options: ollgen.options() }
+    test.assert_eq_str(body_of(ollembed.encode(two)),
+        "error:bad_request:/api/embeddings takes one prompt; use embed_many for several")
+
+@test
+fn test_an_embedding_reply_is_rows_of_numbers_in_either_endpoint_s_shape() [io]
+    match ollembed.decode("{\"model\":\"m\",\"embeddings\":[[1,2.5],[0.25,-3]],\"total_duration\":9,\"load_duration\":8,\"prompt_eval_count\":7}")
+        Err(_) => test.fail("refused")
+        Ok(e)  =>
+            test.assert_eq_str(e.model, "m")
+            test.assert(list.len(e.vectors) == 2)
+            test.assert(e.vectors[0][0] == 1.0 and e.vectors[0][1] == 2.5)
+            test.assert(e.vectors[1][1] == -3.0)
+            test.assert(e.timings.total_duration_ns == 9 and e.timings.load_duration_ns == 8)
+            test.assert(e.timings.prompt_eval_count == 7)
+            test.assert(ollembed.dimension(e) == 2)
+            test.assert(ollembed.is_well_formed(e))
+    match ollembed.decode("{\"embedding\":[0.5,0.25]}")
+        Err(_) => test.fail("refused")
+        Ok(e)  =>
+            test.case("the older endpoint's one vector is a one-row answer")
+            test.assert(list.len(e.vectors) == 1 and e.vectors[0][1] == 0.25)
+            test.assert_eq_str(e.model, "")
+
+@test
+fn test_an_embedding_reply_that_is_not_numbers_is_refused_by_what_it_lacked() [io]
+    test.assert_eq_str(embed_kind("{\"embeddings\":[[\"a\"]]}"), "error:malformed:embeddings of numbers")
+    test.assert_eq_str(embed_kind("{\"embeddings\":[3]}"), "error:malformed:embeddings of numbers")
+    test.assert_eq_str(embed_kind("{\"embedding\":[\"a\"]}"), "error:malformed:embedding of numbers")
+    test.assert_eq_str(embed_kind("{\"model\":\"m\"}"), "error:malformed:embeddings")
+    test.assert_eq_str(embed_kind("{\"error\":\"model not found\"}"), "error:stream_error:model not found")
+    test.assert_eq_str(embed_kind("nope"), "error:malformed:JSON object on the line")
+    test.assert_eq_str(embed_kind("{\"embeddings\":[]}"), "ok:0")
+
+@test
+fn test_a_vector_is_well_formed_only_if_every_row_has_one_width_and_finite_numbers() [io]
+    let t = ollgen.no_timings()
+    let good = OllEmbedding { model: "m", vectors: [[1.0, 2.0], [3.0, 4.0]], timings: t }
+    test.assert(ollembed.is_well_formed(good))
+    let ragged = OllEmbedding { model: "m", vectors: [[1.0, 2.0], [3.0]], timings: t }
+    test.assert(not ollembed.is_well_formed(ragged))
+    let nan = OllEmbedding { model: "m", vectors: [[1.0, math.nan()]], timings: t }
+    test.assert(not ollembed.is_well_formed(nan))
+    let inf = OllEmbedding { model: "m", vectors: [[math.infinity(), 1.0]], timings: t }
+    test.assert(not ollembed.is_well_formed(inf))
+    let neg = OllEmbedding { model: "m", vectors: [[1.0, 0.0 - math.infinity()]], timings: t }
+    test.assert(not ollembed.is_well_formed(neg))
+    let none = OllEmbedding { model: "m", vectors: [], timings: t }
+    test.assert(ollembed.is_well_formed(none))
+    test.assert(ollembed.dimension(none) == 0)
+    test.assert(ollembed.first(none) == None)
+    match ollembed.first(good)
+        Some(v) => test.assert(list.len(v) == 2 and v[1] == 2.0)
+        None    => test.fail("no first vector")

@@ -1,0 +1,539 @@
+// ollama_api_edge_tests.nv — the client over a transport that records
+// what it was asked to send and answers what it was told to.
+//
+// `Wire` performs nothing: a call over it costs no effect at all.  Its
+// `seen` list holds one `METHOD path body` line per request, which is
+// how these tests pin the paths, the methods and the bodies a call
+// writes.  Its `chunks` are what a streamed body answers to the first,
+// second and later reads; an empty answer is the peer closing.
+
+use std.test
+use std.bytes
+use std.list
+use llmcfault
+use llmchttp
+use ollapi
+use ollembed
+use ollfault
+use ollgen
+use ollmodel
+use ollpull
+use promptmsg
+
+struct Wire
+    status: Int
+    body: [u8]
+    chunks: [[u8]]
+    // The fault every exchange and open answers, when set.
+    fault: ?LlmcFault
+    // The fault every read answers, when set.
+    read_fault: ?LlmcFault
+    var seen: [Str]
+    var reads: [Int]
+
+fn octets(text: Str) -> [u8]
+    bytes.to_byte_list(bytes.from_str(text))
+
+fn text_of(bs: [u8]) -> Str
+    var wide: [Int] = []
+    for b in bs
+        list.push(wide, b as Int)
+    bytes.to_str(bytes.from_byte_list(wide))
+
+impl LlmcTransport[] for Wire
+    fn llmc_exchange(var self, method: Str, path: Str, headers: [Str],
+                     body: [u8]) -> Result<LlmcHttpReply, LlmcFault>
+        list.push(self.seen, "${method} ${path} ${text_of(body)}")
+        match self.fault
+            Some(f) => Err(f)
+            None    => Ok(LlmcHttpReply { status: self.status, headers: headers,
+                                          body: self.body[:], streamed: false })
+
+    fn llmc_open(var self, method: Str, path: Str, headers: [Str],
+                 body: [u8]) -> Result<LlmcHttpReply, LlmcFault>
+        list.push(self.seen, "${method} ${path} ${text_of(body)}")
+        match self.fault
+            Some(f) => Err(f)
+            None    => Ok(LlmcHttpReply { status: self.status, headers: headers, body: [],
+                                          streamed: true })
+
+    fn llmc_read(var self, max: Int) -> Result<[u8], LlmcFault>
+        match self.read_fault
+            Some(f) => Err(f)
+            None    =>
+                let i = list.len(self.reads)
+                list.push(self.reads, i)
+                if i < list.len(self.chunks)
+                    Ok(self.chunks[i][:])
+                else
+                    Ok([])
+
+    fn llmc_close(var self) -> ?LlmcFault
+        None
+
+fn wire(status: Int, body: Str) -> Wire
+    Wire { status: status, body: octets(body), chunks: [], fault: None, read_fault: None,
+           seen: [], reads: [] }
+
+fn streaming(status: Int, chunks: [Str]) -> Wire
+    Wire { status: status, body: [], chunks: list.map(chunks, c => octets(c)), fault: None,
+           read_fault: None, seen: [], reads: [] }
+
+fn failing(f: LlmcFault) -> Wire
+    Wire { status: 200, body: [], chunks: [], fault: Some(f), read_fault: None, seen: [],
+           reads: [] }
+
+fn breaking_reads(f: LlmcFault) -> Wire
+    Wire { status: 200, body: [], chunks: [], fault: None, read_fault: Some(f), seen: [],
+           reads: [] }
+
+fn kind(f: OllFault) -> Str
+    match f
+        OllServerNotRunning(a)   => "not_running:${a}"
+        OllModelNotPulled(m)     => "not_pulled:${m}"
+        OllModelLoadFailed(m, w) => "load_failed:${m}:${w}"
+        OllBadRequest(w)         => "bad_request:${w}"
+        OllServerError(s, w)     => "server_error:${s}:${w}"
+        OllTransportFailed(w)    => "transport:${w}"
+        OllStreamError(w)        => "stream_error:${w}"
+        OllStreamTruncated(n)    => "truncated:${n}"
+        OllMalformedReply(w)     => "malformed:${w}"
+        OllBadModelName(n)       => "bad_name:${n}"
+        OllBadModelfile(l, w)    => "bad_modelfile:${l}:${w}"
+
+fn said(w: Wire, i: Int) -> Str
+    if i < list.len(w.seen)
+        return w.seen[i]
+    "(nothing)"
+
+fn generated(w: Wire) -> Str
+    match ollapi.generate(w, ollgen.generate("llama3", "hi"))
+        Ok(r)  => "ok:${r.text}"
+        Err(f) => "error:${kind(f)}"
+
+fn event_names(es: [OllPullEvent]) -> Str
+    var out: [Str] = []
+    for e in es
+        match e
+            OllPullStatus(s)         => list.push(out, "status:${s}")
+            OllPullProgress(d, c, t) => list.push(out, "progress:${d}:${c}:${t}")
+            OllPullDone              => list.push(out, "done")
+            OllPullFailed(m)         => list.push(out, "failed:${m}")
+    str_join(out)
+
+fn str_join(xs: [Str]) -> Str
+    var out = ""
+    for i in 0..list.len(xs)
+        if i > 0
+            out = out + ","
+        out = out + xs[i]
+    out
+
+// ── what a call writes ──────────────────────────────────────────────
+
+@test
+fn test_a_generate_is_a_post_to_its_path_with_its_body() [io]
+    let w = wire(200, "{\"response\":\"blue\",\"done\":true}")
+    test.assert_eq_str(generated(w), "ok:blue")
+    test.assert(list.len(w.seen) == 1)
+    test.assert_eq_str(said(w, 0),
+        "POST /api/generate {\"model\":\"llama3\",\"prompt\":\"hi\",\"stream\":false}")
+
+@test
+fn test_a_chat_is_a_post_with_the_conversation() [io]
+    let w = wire(200, "{\"message\":{\"content\":\"hi\"},\"done\":true}")
+    match ollapi.chat(w, ollgen.chat("llama3", promptmsg.convo([promptmsg.user("q")])))
+        Ok(r)  => test.assert_eq_str(r.text, "hi")
+        Err(_) => test.fail("refused")
+    test.assert_eq_str(said(w, 0),
+        "POST /api/chat {\"model\":\"llama3\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],\"stream\":false}")
+
+@test
+fn test_a_reply_with_any_other_status_is_the_fault_its_status_implies() [io]
+    test.assert_eq_str(generated(wire(404, "{\"error\":\"model 'llama3' not found\"}")),
+        "error:not_pulled:llama3")
+    test.assert_eq_str(generated(wire(500, "{\"error\":\"boom\"}")), "error:server_error:500:boom")
+    test.assert_eq_str(generated(wire(400, "{\"error\":\"bad\"}")), "error:bad_request:bad")
+    test.assert_eq_str(generated(wire(199, "x")), "error:server_error:199:x")
+    test.assert_eq_str(generated(wire(300, "x")), "error:server_error:300:x")
+    test.assert_eq_str(generated(wire(299, "{\"response\":\"edge\",\"done\":true}")), "ok:edge")
+    test.assert_eq_str(generated(wire(200, "nope")), "error:malformed:JSON object on the line")
+
+@test
+fn test_a_transport_that_failed_is_told_from_a_server_that_is_not_there() [io]
+    test.assert_eq_str(generated(failing(LlmcTransportFailed("Connection refused (os error 111)"))),
+        "error:not_running:the address the transport was built for")
+    test.assert_eq_str(generated(failing(LlmcTransportFailed("could not connect to host"))),
+        "error:not_running:the address the transport was built for")
+    test.assert_eq_str(generated(failing(LlmcTransportFailed("reset by peer"))),
+        "error:transport:reset by peer")
+    test.assert_eq_str(generated(failing(LlmcTimedOut(1500))), "error:transport:no answer after 1500 ms")
+    test.assert_eq_str(generated(failing(LlmcStreamTruncated(12))),
+        "error:transport:the connection closed after 12 characters")
+    test.assert_eq_str(generated(failing(LlmcBadEncoding("odd"))),
+        "error:transport:" + LlmcBadEncoding("odd").message())
+
+@test
+fn test_the_management_calls_use_the_method_and_path_of_their_endpoint() [io]
+    let tags = wire(200, "{\"models\":[]}")
+    match ollapi.tags(tags)
+        Ok(ts) => test.assert(list.len(ts) == 0)
+        Err(_) => test.fail("refused")
+    test.assert_eq_str(said(tags, 0), "GET /api/tags ")
+
+    let ps = wire(200, "{\"models\":[]}")
+    match ollapi.ps(ps)
+        Ok(rs) => test.assert(list.len(rs) == 0)
+        Err(_) => test.fail("refused")
+    test.assert_eq_str(said(ps, 0), "GET /api/ps ")
+
+    let version = wire(200, "{\"version\":\"0.5.0\"}")
+    match ollapi.version(version)
+        Ok(v)  => test.assert_eq_str(v, "0.5.0")
+        Err(_) => test.fail("refused")
+    test.assert_eq_str(said(version, 0), "GET /api/version ")
+
+    let show = wire(200, "{\"capabilities\":[\"tools\"]}")
+    match ollapi.show(show, "llama3:8b")
+        Ok(s)  => test.assert(ollmodel.can(s, "tools"))
+        Err(_) => test.fail("refused")
+    test.assert_eq_str(said(show, 0), "POST /api/show {\"model\":\"llama3:8b\"}")
+
+    let gone = wire(200, "")
+    match ollapi.delete(gone, "llama3")
+        Ok(_)  => test.assert(true)
+        Err(_) => test.fail("refused")
+    test.assert_eq_str(said(gone, 0), "DELETE /api/delete {\"model\":\"llama3\"}")
+
+    let cp = wire(200, "")
+    match ollapi.copy(cp, "llama3", "mine")
+        Ok(_)  => test.assert(true)
+        Err(_) => test.fail("refused")
+    test.assert_eq_str(said(cp, 0), "POST /api/copy {\"source\":\"llama3\",\"destination\":\"mine\"}")
+
+@test
+fn test_a_management_call_names_what_it_refused() [io]
+    match ollapi.version(wire(200, "{\"build\":1}"))
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "malformed:version")
+    match ollapi.version(wire(200, "[1]"))
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "malformed:JSON object on the line")
+    match ollapi.show(wire(200, "{}"), "a b")
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "bad_name:a b")
+    match ollapi.delete(wire(200, ""), "a b")
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "bad_name:a b")
+    match ollapi.copy(wire(200, ""), "a b", "ok")
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "bad_name:a b")
+    match ollapi.copy(wire(200, ""), "ok", "a b")
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "bad_name:a b")
+    match ollapi.delete(wire(404, "{\"error\":\"model 'x' not found\"}"), "x")
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "not_pulled:x")
+    match ollapi.tags(wire(500, "boom"))
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "server_error:500:boom")
+
+@test
+fn test_a_model_is_loaded_and_unloaded_by_an_empty_prompt_and_a_residency() [io]
+    let body = "{\"model\":\"llama3\",\"response\":\"\",\"done\":true,\"done_reason\":\"load\"}"
+    let w = wire(200, body)
+    match ollapi.preload(w, "llama3", OllKeepForever)
+        Ok(r)  => test.assert_eq_str(r.text, "")
+        Err(_) => test.fail("refused")
+    test.assert_eq_str(said(w, 0),
+        "POST /api/generate {\"model\":\"llama3\",\"prompt\":\"\",\"stream\":false,\"keep_alive\":-1}")
+    let u = wire(200, body)
+    match ollapi.unload(u, "llama3")
+        Ok(_)  => test.assert(true)
+        Err(_) => test.fail("refused")
+    test.assert_eq_str(said(u, 0),
+        "POST /api/generate {\"model\":\"llama3\",\"prompt\":\"\",\"stream\":false,\"keep_alive\":0}")
+
+// ── embeddings ──────────────────────────────────────────────────────
+
+@test
+fn test_a_batch_is_one_request_and_a_list_without_batch_is_one_each() [io]
+    let body = "{\"model\":\"m\",\"embeddings\":[[0.5,1.5]],\"embedding\":[0.5,1.5],\"prompt_eval_count\":3,\"total_duration\":10,\"load_duration\":2}"
+    let one = wire(200, body)
+    match ollapi.embed(one, ollembed.embed_many("m", ["a", "b"]))
+        Err(_) => test.fail("refused")
+        Ok(e)  => test.assert(list.len(e.vectors) == 1)
+    test.assert(list.len(one.seen) == 1)
+    test.assert_eq_str(said(one, 0),
+        "POST /api/embed {\"model\":\"m\",\"input\":[\"a\",\"b\"],\"truncate\":true}")
+
+    let each = wire(200,
+        "{\"embedding\":[0.5,1.5],\"prompt_eval_count\":3,\"total_duration\":10,\"load_duration\":2}")
+    let r = OllEmbedRequest { model: "m", inputs: ["a", "b"], batch: false, truncate: true,
+                              keep_alive: OllKeepDefault, options: ollgen.options() }
+    match ollapi.embed(each, r)
+        Err(_) => test.fail("refused")
+        Ok(e)  =>
+            test.assert(list.len(e.vectors) == 2)
+            test.assert(e.vectors[1][0] == 0.5)
+            test.assert(e.timings.prompt_eval_count == 6)
+            test.assert(e.timings.total_duration_ns == 20)
+            test.assert(e.timings.load_duration_ns == 4)
+    test.assert(list.len(each.seen) == 2)
+    test.assert_eq_str(said(each, 0), "POST /api/embeddings {\"model\":\"m\",\"prompt\":\"a\"}")
+    test.assert_eq_str(said(each, 1), "POST /api/embeddings {\"model\":\"m\",\"prompt\":\"b\"}")
+
+@test
+fn test_every_summed_timing_adds_field_by_field() [io]
+    let full = "{\"embedding\":[1.0],\"total_duration\":1,\"load_duration\":2,\"prompt_eval_count\":4}"
+    let r = OllEmbedRequest { model: "m", inputs: ["a", "b", "c"], batch: false, truncate: true,
+                              keep_alive: OllKeepDefault, options: ollgen.options() }
+    match ollapi.embed(wire(200, full), r)
+        Err(_) => test.fail("refused")
+        Ok(e)  =>
+            test.assert(e.timings.total_duration_ns == 3 and e.timings.load_duration_ns == 6)
+            test.assert(e.timings.prompt_eval_count == 12)
+            test.assert(e.timings.prompt_eval_duration_ns == 0)
+            test.assert(e.timings.eval_count == 0 and e.timings.eval_duration_ns == 0)
+
+@test
+fn test_an_embedding_call_refuses_what_it_cannot_send() [io]
+    let none = OllEmbedRequest { model: "m", inputs: [], batch: false, truncate: true,
+                                 keep_alive: OllKeepDefault, options: ollgen.options() }
+    let w = wire(200, "{}")
+    match ollapi.embed(w, none)
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "bad_request:an embedding request needs at least one input")
+    test.assert(list.len(w.seen) == 0)
+    match ollapi.embed(wire(200, "{}"), ollembed.embed_many("m", []))
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "bad_request:an embedding request needs at least one input")
+    match ollapi.embed(wire(200, "{}"), ollembed.embed("a b", "t"))
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "bad_name:a b")
+    match ollapi.embed(wire(404, "{\"error\":\"model 'm' not found\"}"), ollembed.embed("m", "t"))
+        Ok(_)  => test.fail("accepted")
+        Err(f) => test.assert_eq_str(kind(f), "not_pulled:m")
+
+// ── streams ─────────────────────────────────────────────────────────
+
+@test
+fn test_a_stream_is_opened_for_the_requested_model_and_pumped_to_its_end() [io]
+    let w = streaming(200, ["{\"response\":\"The \",\"done\":false}\n{\"resp",
+                            "onse\":\"sky\",\"done\":false}\n",
+                            "{\"response\":\"\",\"done\":true,\"done_reason\":\"stop\"}\n"])
+    match ollapi.generate_stream(w, ollgen.generate("llama3", "why"))
+        Err(_) => test.fail("refused")
+        Ok(s0) =>
+            test.assert_eq_str(said(w, 0),
+                "POST /api/generate {\"model\":\"llama3\",\"prompt\":\"why\",\"stream\":true}")
+            test.assert_eq_str(s0.acc.model, "llama3")
+            test.assert(s0.read_bytes == 0)
+            match ollapi.stream_next(w, s0)
+                Err(_) => test.fail("first read refused")
+                Ok(a)  =>
+                    test.case("the first read holds one object and half of another")
+                    test.assert(list.len(a.chunks) == 1)
+                    test.assert_eq_str(a.chunks[0].delta, "The ")
+                    test.assert(a.state.read_bytes == 39)
+                    test.assert(ollnd_pending(a.state) == 6)
+                    match ollapi.stream_next(w, a.state)
+                        Err(_) => test.fail("second read refused")
+                        Ok(b)  =>
+                            test.assert(list.len(b.chunks) == 1)
+                            test.assert_eq_str(b.chunks[0].delta, "sky")
+                            match ollapi.stream_next(w, b.state)
+                                Err(_) => test.fail("third read refused")
+                                Ok(c)  =>
+                                    test.assert(c.state.acc.finished)
+                                    test.assert(c.state.acc.objects_seen == 3)
+                                    match ollgen.finish(c.state.acc)
+                                        Err(_) => test.fail("truncated")
+                                        Ok(r)  =>
+                                            test.assert_eq_str(r.text, "The sky")
+                                            test.assert_eq_str(r.model, "llama3")
+                                    test.case("a read after the end, from a closed peer, is not a truncation")
+                                    match ollapi.stream_next(w, c.state)
+                                        Err(_) => test.fail("refused")
+                                        Ok(d)  =>
+                                            test.assert(list.len(d.chunks) == 0)
+                                            test.assert(d.state.acc.finished)
+
+fn ollnd_pending(s: OllStreamState) -> Int
+    list.len(s.reader.pending) - s.reader.offset
+
+@test
+fn test_a_stream_the_peer_closed_early_says_how_far_it_got() [io]
+    let w = streaming(200, ["{\"response\":\"a\",\"done\":false}\n"])
+    match ollapi.chat_stream(w, ollgen.chat("llama3", promptmsg.empty_convo()))
+        Err(_) => test.fail("refused")
+        Ok(s0) =>
+            test.assert_eq_str(said(w, 0),
+                "POST /api/chat {\"model\":\"llama3\",\"messages\":[],\"stream\":true}")
+            match ollapi.stream_next(w, s0)
+                Err(_) => test.fail("first read refused")
+                Ok(a)  =>
+                    match ollapi.stream_next(w, a.state)
+                        Ok(_)  => test.fail("a truncated stream was accepted")
+                        Err(f) => test.assert_eq_str(kind(f), "truncated:1")
+
+@test
+fn test_a_failure_inside_a_stream_and_a_failing_read_are_errors() [io]
+    let w = streaming(200, ["{\"error\":\"boom\"}\n"])
+    match ollapi.generate_stream(w, ollgen.generate("m", "p"))
+        Err(_) => test.fail("refused")
+        Ok(s0) =>
+            match ollapi.stream_next(w, s0)
+                Ok(_)  => test.fail("accepted")
+                Err(f) => test.assert_eq_str(kind(f), "stream_error:boom")
+    let bad = streaming(200, ["{\"response\":\"x\"}\nnope\n"])
+    match ollapi.generate_stream(bad, ollgen.generate("m", "p"))
+        Err(_) => test.fail("refused")
+        Ok(s0) =>
+            match ollapi.stream_next(bad, s0)
+                Ok(_)  => test.fail("accepted")
+                Err(f) => test.assert_eq_str(kind(f), "malformed:JSON object on the line")
+    let r = breaking_reads(LlmcTransportFailed("reset"))
+    match ollapi.generate_stream(r, ollgen.generate("m", "p"))
+        Err(_) => test.fail("refused")
+        Ok(s0) =>
+            match ollapi.stream_next(r, s0)
+                Ok(_)  => test.fail("accepted")
+                Err(f) => test.assert_eq_str(kind(f), "transport:reset")
+
+@test
+fn test_a_stream_that_will_not_open_says_why_with_the_body_the_server_sent() [io]
+    let w = streaming(404, ["{\"error\":\"model 'llama3' ", "not found\"}"])
+    match ollapi.generate_stream(w, ollgen.generate("llama3", "p"))
+        Ok(_)  => test.fail("opened")
+        Err(f) => test.assert_eq_str(kind(f), "not_pulled:llama3")
+    match ollapi.chat_stream(streaming(500, []), ollgen.chat("m", promptmsg.empty_convo()))
+        Ok(_)  => test.fail("opened")
+        Err(f) => test.assert_eq_str(kind(f), "server_error:500:")
+    match ollapi.generate_stream(failing(LlmcTransportFailed("connection refused")), ollgen.generate("m", "p"))
+        Ok(_)  => test.fail("opened")
+        Err(f) => test.assert_eq_str(kind(f), "not_running:the address the transport was built for")
+    test.case("a body that cannot be read after a refusal is the refusal with no text")
+    let both = Wire { status: 500, body: [], chunks: [], fault: None,
+                      read_fault: Some(LlmcTransportFailed("x")), seen: [], reads: [] }
+    match ollapi.generate_stream(both, ollgen.generate("m", "p"))
+        Ok(_)  => test.fail("opened")
+        Err(f) => test.assert_eq_str(kind(f), "server_error:500:")
+    match ollapi.generate_stream(wire(200, ""), ollgen.generate("a b", "p"))
+        Ok(_)  => test.fail("opened")
+        Err(f) => test.assert_eq_str(kind(f), "bad_name:a b")
+    match ollapi.chat_stream(wire(200, ""), ollgen.chat("a b", promptmsg.empty_convo()))
+        Ok(_)  => test.fail("opened")
+        Err(f) => test.assert_eq_str(kind(f), "bad_name:a b")
+
+// ── pull, push and create ───────────────────────────────────────────
+
+@test
+fn test_a_pull_is_pumped_event_by_event_and_folded() [io]
+    let w = streaming(200, ["{\"status\":\"pulling manifest\"}\n{\"status\":\"pulling sha256:a\",\"digest\":\"sha256:a\",\"total\":100,\"completed\":40}\n",
+                            "{\"status\":\"success\"}\n"])
+    match ollapi.pull_open(w, "llama3", true)
+        Err(_) => test.fail("refused")
+        Ok(s0) =>
+            test.assert_eq_str(said(w, 0),
+                "POST /api/pull {\"model\":\"llama3\",\"insecure\":true,\"stream\":true}")
+            match ollapi.pull_next(w, s0)
+                Err(_) => test.fail("first read refused")
+                Ok(a)  =>
+                    test.assert_eq_str(event_names(a.events),
+                        "status:pulling manifest,progress:sha256:a:40:100")
+                    test.assert(a.stream.state.current_completed == 40)
+                    test.assert(a.stream.read_bytes > 0)
+                    match ollapi.pull_next(w, a.stream)
+                        Err(_) => test.fail("second read refused")
+                        Ok(b)  =>
+                            test.assert_eq_str(event_names(b.events), "done")
+                            test.assert(ollpull.succeeded(b.stream.state))
+                            test.case("a read after success, from a closed peer, is not a truncation")
+                            match ollapi.pull_next(w, b.stream)
+                                Err(_) => test.fail("refused")
+                                Ok(c)  => test.assert(list.len(c.events) == 0)
+
+@test
+fn test_a_pull_that_failed_inside_its_200_arrives_as_an_event() [io]
+    let w = streaming(200, ["{\"error\":\"pull model manifest: file does not exist\"}\n"])
+    match ollapi.pull_open(w, "nope", false)
+        Err(_) => test.fail("refused")
+        Ok(s0) =>
+            match ollapi.pull_next(w, s0)
+                Err(_) => test.fail("refused")
+                Ok(a)  =>
+                    test.assert_eq_str(event_names(a.events), "failed:pull model manifest: file does not exist")
+                    test.assert(not ollpull.succeeded(a.stream.state))
+
+@test
+fn test_a_pull_the_peer_closed_early_says_how_many_events_it_saw() [io]
+    let w = streaming(200, ["{\"status\":\"pulling manifest\"}\n{\"status\":\"verifying\"}\n"])
+    match ollapi.pull_open(w, "llama3", false)
+        Err(_) => test.fail("refused")
+        Ok(s0) =>
+            match ollapi.pull_next(w, s0)
+                Err(_) => test.fail("refused")
+                Ok(a)  =>
+                    match ollapi.pull_next(w, a.stream)
+                        Ok(_)  => test.fail("accepted")
+                        Err(f) => test.assert_eq_str(kind(f), "truncated:2")
+
+@test
+fn test_a_pull_stream_refuses_a_bad_line_a_bad_name_and_a_refusal() [io]
+    let bad = streaming(200, ["nope\n"])
+    match ollapi.pull_open(bad, "llama3", false)
+        Err(_) => test.fail("refused")
+        Ok(s0) =>
+            match ollapi.pull_next(bad, s0)
+                Ok(_)  => test.fail("accepted")
+                Err(f) => test.assert_eq_str(kind(f), "malformed:JSON object on the line")
+    match ollapi.pull_open(wire(200, ""), "a b", false)
+        Ok(_)  => test.fail("opened")
+        Err(f) => test.assert_eq_str(kind(f), "bad_name:a b")
+    match ollapi.pull_open(streaming(404, ["{\"error\":\"nope\"}"]), "llama3", false)
+        Ok(_)  => test.fail("opened")
+        Err(f) => test.assert_eq_str(kind(f), "bad_request:nope")
+
+@test
+fn test_a_push_and_a_create_are_posted_to_their_own_paths() [io]
+    let p = streaming(200, [])
+    match ollapi.push_open(p, "me/llama3", false)
+        Ok(_)  => test.assert(true)
+        Err(_) => test.fail("refused")
+    test.assert_eq_str(said(p, 0),
+        "POST /api/push {\"model\":\"me/llama3\",\"insecure\":false,\"stream\":true}")
+    let c = streaming(200, [])
+    match ollapi.create_open(c, "mine", ollmodel.from("llama3"))
+        Ok(_)  => test.assert(true)
+        Err(_) => test.fail("refused")
+    test.assert_eq_str(said(c, 0),
+        "POST /api/create {\"model\":\"mine\",\"from\":\"llama3\",\"stream\":true,\"parameters\":{},\"messages\":[]}")
+    match ollapi.push_open(streaming(200, []), "a b", false)
+        Ok(_)  => test.fail("opened")
+        Err(f) => test.assert_eq_str(kind(f), "bad_name:a b")
+    match ollapi.create_open(streaming(200, []), "mine", OllModelfile { instructions: [] })
+        Ok(_)  => test.fail("opened")
+        Err(f) => test.assert_eq_str(kind(f), "bad_modelfile:1:the Modelfile has no FROM")
+
+// ── the endpoints and the provider ──────────────────────────────────
+
+@test
+fn test_every_endpoint_has_its_path_and_its_framing() [io]
+    for pair in [(OllEndpointGenerate, true), (OllEndpointChat, true), (OllEndpointPull, true),
+                 (OllEndpointPush, true), (OllEndpointCreate, true), (OllEndpointEmbed, false),
+                 (OllEndpointEmbeddings, false), (OllEndpointTags, false),
+                 (OllEndpointShow, false), (OllEndpointPs, false), (OllEndpointVersion, false),
+                 (OllEndpointDelete, false), (OllEndpointCopy, false)]
+        test.case(ollapi.path_of(pair.0))
+        test.assert(ollapi.streams(pair.0) == pair.1)
+
+@test
+fn test_a_message_that_says_refused_is_a_server_that_is_not_running() [io]
+    let p = ollapi.local_provider()
+    test.assert(ollapi.is_not_running(p, "Connection refused (os error 111)"))
+    test.assert(ollapi.is_not_running(p, "COULD NOT CONNECT to 127.0.0.1"))
+    test.assert(ollapi.is_not_running(p, "cannot connect"))
+    test.assert(ollapi.is_not_running(p, "failed to connect: unreachable"))
+    test.assert(not ollapi.is_not_running(p, "timed out"))
+    test.assert(not ollapi.is_not_running(p, ""))

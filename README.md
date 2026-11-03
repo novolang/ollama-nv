@@ -11,12 +11,6 @@ transport and provider value it uses, and on
 [prompt-nv](https://novo-lang.org/packages/prompt-nv), whose conversation
 type it sends.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
-
 ## What the API is
 
 A **model** is named `family:tag`, such as `llama3.2:3b`, and the tag
@@ -115,10 +109,7 @@ fn main() [io, net, time, async]
                 Err(f)   => println(f.message())
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: ollama-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`.
 
 ## What the package contains
 
@@ -231,6 +222,26 @@ through a transport this package does not know.
     continuing a conversation carries it. `ollgen.with_context` is where it
     goes.
 
+17. **`embed` without `batch` is one request per input.** A list of ten
+    texts through `ollembed.embed`'s older endpoint is ten round trips, and
+    the timings in the reply are the sums. `embed_many` is the one request.
+18. **`/api/create` cannot take an `ADAPTER` path.** The server wants the
+    digest of a blob it already holds, so `ollpull.encode_create` refuses a
+    Modelfile with an `ADAPTER` line and names the line. `ollmodel.render`
+    still writes one, for a Modelfile that goes to the `ollama` program.
+19. **A streamed chat reports text, not tool calls.** `OllChunk` has a
+    delta and no tool-call field, so a model that answers a tool request
+    must be asked through `ollapi.chat`, whose `OllReply.tool_calls` carries
+    them. `ollgen.to_llmc_calls` converts those.
+20. **`ollgen.check` knows the context window and the `raw` contradiction,
+    and nothing about vision.** Whether a model accepts images is a
+    capability, which `ollmodel.can(show, "vision")` answers from
+    `/api/show`.
+21. **A refused connection is `OllServerNotRunning`, and the address in it
+    is the words "the address the transport was built for".** A transport
+    value does not carry its origin, so `ollapi` cannot print it; the
+    provider the transport was built from does.
+
 ## What is not included
 
 - **A transport.** Every call is generic over llm-client-nv's transport
@@ -279,56 +290,25 @@ through a transport this package does not know.
 ## Tests
 
 ```bash
-novo test tests/ollgen_tests.nv     # 21 tests: requests, options, replies, timings
-novo test tests/ollapi_tests.nv     # 20 tests: the endpoints over a recorded transport
-novo test tests/ollpull_tests.nv    # 12 tests: the pull's events and its progress
+novo test tests/ollgen_tests.nv            # 21 tests: requests, options, replies, timings
+novo test tests/ollapi_tests.nv            # 20 tests: the endpoints over a recorded transport
+novo test tests/ollpull_tests.nv           # 12 tests: the pull's events and its progress
+novo test tests/ollama_text_edge_tests.nv  # 39 tests: faults, the line reader, pull state, references, Modelfiles
+novo test tests/ollama_gen_edge_tests.nv   # 30 tests: request bodies, reply decoders, embeddings
+novo test tests/ollama_api_edge_tests.nv   # 21 tests: every call over a transport that records its requests
 ```
 
 The request and reply shapes are the Ollama API reference's own. Because
-every call in `ollapi` is generic over the transport, the suite drives a
+every call in `ollapi` is generic over the transport, the suites drive a
 recorded transcript that costs no effects, so a whole `/api/pull` stream is
-four lines of a string in a test.
+four lines of a string in a test. The edge suites use a transport that also
+records each request as `METHOD path body`, which is how they pin the paths,
+the methods and the bodies that the calls write.
 
-The suite asserts the failures this package exists to prevent: an error
+The suites assert the failures this package exists to prevent: an error
 object inside a 200, a progress bar drawn from per-layer numbers, a stream
 framed on a decoded newline, and a stream that ends without its `done`
-object.
-
-The tests compile today and fail at run, each on the
-`not implemented: ollama-nv.<module>.<fn>` panic that is its body. That is
-the expected state of an interface release. They turn green one at a time
-as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `ollmodel.OLL_DEFAULT_BASE_URL`, `.OLL_DEFAULT_TAG` | yes (they are constants) |
-| `ollmodel.name_of`, `.canonical`, `.short`, `.is_reference` | no |
-| `ollmodel.details_of`, `.tag_of`, `.decode_tags`, `.decode_ps`, `.is_on_gpu` | no |
-| `ollmodel.decode_show`, `.can`, `.context_length` | no |
-| `ollmodel.modelfile_of`, `.from`, `.with_instruction`, `.render`, `.base_of` | no |
-| `ollgen.keep_alive_value`, `.options`, and the five `with_*` option calls | no |
-| `ollgen.encode_options`, `.encode_generate`, `.encode_chat` | no |
-| `ollgen.generate`, `.with_options`, `.with_keep_alive`, `.with_context`, `.raw` | no |
-| `ollgen.chat`, `.chat_with_options`, `.chat_with_tools` | no |
-| `ollgen.is_complete`, `.no_timings`, `.eval_rate`, `.prompt_rate` | no |
-| `ollgen.empty_reply`, `.decode_reply`, `.chunk_of` | no |
-| `ollgen.stream`, `.apply`, `.partial`, `.finish`, `.check` | no |
-| `ollgen.to_llmc_calls`, `.to_llmc_reply` | no |
-| `ollembed.embed`, `.embed_many`, `.with_keep_alive`, `.path_of`, `.encode` | no |
-| `ollembed.decode`, `.dimension`, `.is_well_formed`, `.first` | no |
-| `ollpull.event_of`, `.is_failure`, `.fault_of` | no |
-| `ollpull.state`, `.advance`, `.overall`, `.fraction`, `.describe`, `.succeeded` | no |
-| `ollpull.encode_pull`, `.encode_push`, `.encode_create`, `.events_of` | no |
-| `ollnd.reader`, `.reader_with`, `.feed`, `.take`, `.pending_len`, `.lines_of` | no |
-| `ollnd.parse`, `.is_error`, `.error_of`, `.is_done` | no |
-| `ollapi.local_provider`, `.provider_at`, `.path_of`, `.streams`, `.is_not_running` | no |
-| `ollapi.generate`, `.chat`, `.generate_stream`, `.chat_stream`, `.stream_next` | no |
-| `ollapi.embed`, `.tags`, `.show`, `.ps`, `.version`, `.delete`, `.copy` | no |
-| `ollapi.pull_open`, `.pull_next`, `.push_open`, `.create_open` | no |
-| `ollapi.preload`, `.unload` | no |
-| `ollfault.is_retryable`, `.wants_pull`, `.model_of`, `.of_status`, `OllFault.message` | no |
+object. Line coverage over `src/` is 100%.
 
 ## Licence
 

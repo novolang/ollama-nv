@@ -1,7 +1,5 @@
 // ollpull.nv — `/api/pull`, and the progress a caller pumps.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[]` throughout.
 //
 // **THIS MODULE IS THE LOAD-BEARING INTERFACE OF THE PACKAGE, AND
@@ -37,10 +35,13 @@
 // The same shape covers `/api/push` and `/api/create`, which stream
 // the same objects; `ollapi` drives all three through this module.
 
+use std.bytes
 use std.json
 use std.list
+use std.str
 use ollfault
 use ollmodel
+use ollnd
 
 // One object of a pull's stream, as what it means.
 pub enum OllPullEvent
@@ -71,7 +72,23 @@ pub enum OllPullEvent
 //     // : an event
 // ```
 pub fn event_of(line: Str) -> Result<OllPullEvent, OllFault> []
-    todo("ollama-nv.ollpull.event_of")
+    match ollnd.error_of(line)
+        Some(OllStreamError(message)) =>
+            return Ok(OllPullFailed(message))
+        _                             => 0
+    let v = ollnd.parse(line)!
+    let status = json.get_str(v, "status") ?? ""
+    let digest = json.get_str(v, "digest") ?? ""
+    match json.get_int(v, "total")
+        Some(total) =>
+            if digest != ""
+                return Ok(OllPullProgress(digest, json.get_int(v, "completed") ?? 0, total))
+        None        => 0
+    if status == "success"
+        return Ok(OllPullDone)
+    if status == ""
+        return Err(OllMalformedReply("status"))
+    Ok(OllPullStatus(status))
 
 // Whether an event is the in-band failure.
 //
@@ -86,7 +103,9 @@ pub fn event_of(line: Str) -> Result<OllPullEvent, OllFault> []
 //     // : true
 // ```
 pub fn is_failure(e: OllPullEvent) -> Bool []
-    todo("ollama-nv.ollpull.is_failure")
+    match e
+        OllPullFailed(_) => true
+        _                => false
 
 // The fault an event carries, or None.
 //
@@ -100,7 +119,9 @@ pub fn is_failure(e: OllPullEvent) -> Bool []
 //     // : a failure
 // ```
 pub fn fault_of(e: OllPullEvent) -> ?OllFault []
-    todo("ollama-nv.ollpull.fault_of")
+    match e
+        OllPullFailed(message) => Some(OllStreamError(message))
+        _                      => None
 
 // What a caller accumulates across a pull.
 //
@@ -123,6 +144,9 @@ pub struct OllPullState
     // bar alone looks stuck.
     status: Str
     finished: Bool
+    // How many events have been folded in, which is what
+    // `OllStreamTruncated` reports when a stream stops short.
+    events_seen: Int
 
 // An empty accumulator.
 //
@@ -134,7 +158,45 @@ pub struct OllPullState
 //     // : false
 // ```
 pub fn state() -> OllPullState []
-    todo("ollama-nv.ollpull.state")
+    OllPullState { done_digests: [], done_bytes: 0, current_digest: "",
+                   current_completed: 0, current_total: 0, status: "", finished: false,
+                   events_seen: 0 }
+
+// The accumulator with its current layer moved to the finished ones.
+fn closed(s: OllPullState) -> OllPullState
+    if s.current_digest == ""
+        return s
+    var done = list.clone(s.done_digests)
+    list.push(done, s.current_digest)
+    OllPullState { done_digests: done, done_bytes: s.done_bytes + s.current_total,
+                   current_digest: "", current_completed: 0, current_total: 0,
+                   status: s.status, finished: s.finished, events_seen: s.events_seen }
+
+// The accumulator with one more event counted.
+fn counting(s: OllPullState) -> OllPullState
+    OllPullState { done_digests: s.done_digests, done_bytes: s.done_bytes,
+                   current_digest: s.current_digest, current_completed: s.current_completed,
+                   current_total: s.current_total, status: s.status, finished: s.finished,
+                   events_seen: s.events_seen + 1 }
+
+// The accumulator with a status line.
+fn worded(s: OllPullState, status: Str, finished: Bool) -> OllPullState
+    OllPullState { done_digests: s.done_digests, done_bytes: s.done_bytes,
+                   current_digest: s.current_digest, current_completed: s.current_completed,
+                   current_total: s.current_total, status: status, finished: finished,
+                   events_seen: s.events_seen }
+
+// The accumulator after a progress object for `digest`.
+fn progressed(s: OllPullState, digest: Str, completed: Int, total: Int) -> OllPullState
+    if list.contains(s.done_digests, digest)
+        return s
+    var base = s
+    if s.current_digest != digest
+        base = closed(s)
+    OllPullState { done_digests: base.done_digests, done_bytes: base.done_bytes,
+                   current_digest: digest, current_completed: completed,
+                   current_total: total, status: "pulling ${digest}",
+                   finished: base.finished, events_seen: base.events_seen }
 
 // Fold one event into the accumulator.
 //
@@ -151,7 +213,12 @@ pub fn state() -> OllPullState []
 //     // : pulling manifest
 // ```
 pub fn advance(s: OllPullState, e: OllPullEvent) -> OllPullState []
-    todo("ollama-nv.ollpull.advance")
+    let counted = counting(s)
+    match e
+        OllPullStatus(status)                => worded(counted, status, s.finished)
+        OllPullProgress(digest, done, total) => progressed(counted, digest, done, total)
+        OllPullDone                          => worded(closed(counted), "success", true)
+        OllPullFailed(message)               => worded(counted, "failed: ${message}", false)
 
 // Bytes downloaded across the whole model, and bytes expected.
 //
@@ -171,7 +238,9 @@ pub fn advance(s: OllPullState, e: OllPullEvent) -> OllPullState []
 //     // : 0
 // ```
 pub fn overall(s: OllPullState) -> OllPullTotal []
-    todo("ollama-nv.ollpull.overall")
+    OllPullTotal { completed: s.done_bytes + s.current_completed,
+                   total: s.done_bytes + s.current_total,
+                   layers_done: list.len(s.done_digests) }
 
 // A whole-download byte count.
 pub struct OllPullTotal
@@ -194,7 +263,29 @@ pub struct OllPullTotal
 //     println("${ollpull.fraction(ollpull.state())}")
 // ```
 pub fn fraction(s: OllPullState) -> Float []
-    todo("ollama-nv.ollpull.fraction")
+    let t = overall(s)
+    if t.total <= 0
+        return 0.0
+    if t.completed >= t.total
+        return 1.0
+    t.completed as Float / t.total as Float
+
+// A byte count in the largest binary unit that keeps it above one,
+// with one decimal.
+fn size_text(n: Int) -> Str
+    if n < 1024
+        return "${n} B"
+    var unit = 1024
+    var name = "KiB"
+    if n >= 1073741824
+        unit = 1073741824
+        name = "GiB"
+    elif n >= 1048576
+        unit = 1048576
+        name = "MiB"
+    let whole = n / unit
+    let tenth = n % unit * 10 / unit
+    "${whole}.${tenth} ${name}"
 
 // One line a terminal can print, rebuilt each time.
 //
@@ -209,7 +300,18 @@ pub fn fraction(s: OllPullState) -> Float []
 //     println(ollpull.describe(ollpull.state()))
 // ```
 pub fn describe(s: OllPullState) -> Str []
-    todo("ollama-nv.ollpull.describe")
+    if s.finished
+        let t = overall(s)
+        return "success: ${t.layers_done} layers, ${size_text(t.completed)}"
+    let layer = list.len(s.done_digests) + 1
+    if s.current_total > 0 and s.status == "pulling ${s.current_digest}"
+        let pct = s.current_completed * 100 / s.current_total
+        return "layer ${layer}: ${size_text(s.current_completed)} of ${size_text(s.current_total)} (${pct}%)"
+    if s.status == ""
+        return "waiting for the server"
+    if s.current_digest != ""
+        return "${s.status} (layer ${layer})"
+    s.status
 
 // Whether the pull is over, successfully.
 //
@@ -226,7 +328,14 @@ pub fn describe(s: OllPullState) -> Str []
 //     // : false
 // ```
 pub fn succeeded(s: OllPullState) -> Bool []
-    todo("ollama-nv.ollpull.succeeded")
+    s.finished
+
+// The body `/api/pull` and `/api/push` share.
+fn transfer_body(model: Str, insecure: Bool) -> Result<JsonValueH, OllFault>
+    if not ollmodel.is_reference(model)
+        return Err(OllBadModelName(model))
+    Ok(json.object([("model", json.string(model)), ("insecure", json.bool(insecure)),
+                    ("stream", json.bool(true))]))
 
 // The `/api/pull` request body.
 //
@@ -246,7 +355,7 @@ pub fn succeeded(s: OllPullState) -> Bool []
 //     // : object
 // ```
 pub fn encode_pull(model: Str, insecure: Bool) -> Result<JsonValueH, OllFault> []
-    todo("ollama-nv.ollpull.encode_pull")
+    transfer_body(model, insecure)
 
 // The `/api/push` request body.
 //
@@ -261,7 +370,62 @@ pub fn encode_pull(model: Str, insecure: Bool) -> Result<JsonValueH, OllFault> [
 //     // : object
 // ```
 pub fn encode_push(model: Str, insecure: Bool) -> Result<JsonValueH, OllFault> []
-    todo("ollama-nv.ollpull.encode_push")
+    transfer_body(model, insecure)
+
+// The value of a `PARAMETER`: a number when it reads as one.
+fn parameter_value(text: Str) -> JsonValueH
+    match str.to_int(text)
+        Some(n) =>
+            return json.int(n)
+        None    => 0
+    match str.to_float(text)
+        Some(f) => json.float(f)
+        None    => json.string(text)
+
+// The `parameters` object of a create body.  Every `stop` is collected
+// into one array, as the server expects.
+fn parameters_of(m: OllModelfile) -> JsonValueH
+    var pairs: [(Str, JsonValueH)] = []
+    var stops: [JsonValueH] = []
+    for i in m.instructions
+        match i
+            OllParameter(name, value) =>
+                if name == "stop"
+                    list.push(stops, json.string(value))
+                else
+                    list.push(pairs, (name, parameter_value(value)))
+            _                         => 0
+    if list.len(stops) > 0
+        list.push(pairs, ("stop", json.array(stops)))
+    json.object(pairs)
+
+// The messages of a create body.
+fn messages_of(m: OllModelfile) -> JsonValueH
+    var out: [JsonValueH] = []
+    for i in m.instructions
+        match i
+            OllMessage(role, text) =>
+                list.push(out, json.object([("role", json.string(role)),
+                                            ("content", json.string(text))]))
+            _                      => 0
+    json.array(out)
+
+// The text of the last instruction of one kind, or empty.
+fn last_text(m: OllModelfile, kind: Str) -> Str
+    var out = ""
+    for i in m.instructions
+        match i
+            OllTemplate(text) =>
+                if kind == "template"
+                    out = text
+            OllSystem(text)   =>
+                if kind == "system"
+                    out = text
+            OllLicense(text)  =>
+                if kind == "license"
+                    out = text
+            _                 => 0
+    out
 
 // The `/api/create` request body, from a Modelfile value.
 //
@@ -277,7 +441,29 @@ pub fn encode_push(model: Str, insecure: Bool) -> Result<JsonValueH, OllFault> [
 //     // : object
 // ```
 pub fn encode_create(name: Str, m: OllModelfile) -> Result<JsonValueH, OllFault> []
-    todo("ollama-nv.ollpull.encode_create")
+    if not ollmodel.is_reference(name)
+        return Err(OllBadModelName(name))
+    let base = ollmodel.base_of(m)
+    if base == ""
+        return Err(OllBadModelfile(1, "the Modelfile has no FROM"))
+    var at = 1
+    for i in m.instructions
+        match i
+            OllAdapter(_) =>
+                return Err(OllBadModelfile(at,
+                    "an ADAPTER path cannot be sent: the server takes the digest of an uploaded blob"))
+            _             => 0
+        at = at + 1
+    var pairs: [(Str, JsonValueH)] = [("model", json.string(name)),
+                                      ("from", json.string(base)),
+                                      ("stream", json.bool(true)),
+                                      ("parameters", parameters_of(m)),
+                                      ("messages", messages_of(m))]
+    for kind in ["template", "system", "license"]
+        let text = last_text(m, kind)
+        if text != ""
+            list.push(pairs, (kind, json.string(text)))
+    Ok(json.object(pairs))
 
 // Every event in a stream a caller already has whole.
 //
@@ -294,4 +480,11 @@ pub fn encode_create(name: Str, m: OllModelfile) -> Result<JsonValueH, OllFault>
 //     // : 0
 // ```
 pub fn events_of(body: Str) -> Result<[OllPullEvent], OllFault> []
-    todo("ollama-nv.ollpull.events_of")
+    var out: [OllPullEvent] = []
+    let lines = ollnd.lines_of(bytes.to_byte_list(bytes.from_str(body)))!
+    for line in lines
+        let e = event_of(line)!
+        list.push(out, e)
+        if is_failure(e)
+            break
+    Ok(out)

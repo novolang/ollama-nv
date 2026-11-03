@@ -1,8 +1,6 @@
 // ollembed.nv — `/api/embed`, and the older `/api/embeddings` beside
 // it.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `[]` throughout.
 //
 // TWO ENDPOINTS, AND THE DIFFERENCE IS NOT COSMETIC.
@@ -29,9 +27,13 @@
 // for a caller who needed to know they were not.  `embnorm.l2_normalize`
 // is the call, and it belongs where the arithmetic is.
 
+use std.json
 use std.list
+use std.math
 use ollfault
 use ollgen
+use ollmodel
+use ollnd
 
 // One embedding request.
 pub struct OllEmbedRequest
@@ -62,7 +64,8 @@ pub struct OllEmbedRequest
 //     // : 1
 // ```
 pub fn embed(model: Str, text: Str) -> OllEmbedRequest []
-    todo("ollama-nv.ollembed.embed")
+    OllEmbedRequest { model: model, inputs: [text], batch: false, truncate: true,
+                      keep_alive: OllKeepDefault, options: ollgen.options() }
 
 // A request for many texts, through `/api/embed`.
 //
@@ -75,7 +78,8 @@ pub fn embed(model: Str, text: Str) -> OllEmbedRequest []
 //     // : true
 // ```
 pub fn embed_many(model: Str, texts: [Str]) -> OllEmbedRequest []
-    todo("ollama-nv.ollembed.embed_many")
+    OllEmbedRequest { model: model, inputs: texts, batch: true, truncate: true,
+                      keep_alive: OllKeepDefault, options: ollgen.options() }
 
 // The same request with a residency.
 //
@@ -95,7 +99,8 @@ pub fn embed_many(model: Str, texts: [Str]) -> OllEmbedRequest []
 //     // : -1
 // ```
 pub fn with_keep_alive(r: OllEmbedRequest, k: OllKeepAlive) -> OllEmbedRequest []
-    todo("ollama-nv.ollembed.with_keep_alive")
+    OllEmbedRequest { model: r.model, inputs: r.inputs, batch: r.batch, truncate: r.truncate,
+                      keep_alive: k, options: r.options }
 
 // The path this request goes to.
 //
@@ -110,7 +115,16 @@ pub fn with_keep_alive(r: OllEmbedRequest, k: OllKeepAlive) -> OllEmbedRequest [
 //     // : /api/embed
 // ```
 pub fn path_of(r: OllEmbedRequest) -> Str []
-    todo("ollama-nv.ollembed.path_of")
+    if r.batch
+        return "/api/embed"
+    "/api/embeddings"
+
+// A residency as the number of seconds the server reads.
+fn keep_alive_json(k: OllKeepAlive) -> JsonValueH
+    match k
+        OllKeepForever    => json.int(-1)
+        OllKeepSeconds(n) => json.int(n)
+        _                 => json.int(0)
 
 // The request body.
 //
@@ -123,7 +137,25 @@ pub fn path_of(r: OllEmbedRequest) -> Str []
 //         Err(_) => false
 // ```
 pub fn encode(r: OllEmbedRequest) -> Result<JsonValueH, OllFault> []
-    todo("ollama-nv.ollembed.encode")
+    if not ollmodel.is_reference(r.model)
+        return Err(OllBadModelName(r.model))
+    if list.len(r.inputs) == 0
+        return Err(OllBadRequest("an embedding request needs at least one input"))
+    var pairs: [(Str, JsonValueH)] = [("model", json.string(r.model))]
+    if r.batch
+        list.push(pairs, ("input", json.array(list.map(r.inputs, t => json.string(t)))))
+        list.push(pairs, ("truncate", json.bool(r.truncate)))
+    else
+        if list.len(r.inputs) > 1
+            return Err(OllBadRequest("/api/embeddings takes one prompt; use embed_many for several"))
+        list.push(pairs, ("prompt", json.string(r.inputs[0])))
+    let opts = ollgen.encode_options(r.options)
+    if (json.len(opts) ?? 0) > 0
+        list.push(pairs, ("options", opts))
+    match r.keep_alive
+        OllKeepDefault => 0
+        _              => list.push(pairs, ("keep_alive", keep_alive_json(r.keep_alive)))
+    Ok(json.object(pairs))
 
 // What came back.
 pub struct OllEmbedding
@@ -133,6 +165,25 @@ pub struct OllEmbedding
     // that zipped them must not have reordered the inputs.
     vectors: [[Float]]
     timings: OllTimings
+
+// The numbers of a JSON array as floats, or none when an element is not
+// a number.
+fn row_of(items: [JsonValueH]) -> ?[Float]
+    var out: [Float] = []
+    for item in items
+        match json.to_float(item)
+            Some(x) => list.push(out, x)
+            None    =>
+                return None
+    Some(out)
+
+// The timings an embedding reply carries: a total and a load, and the
+// count of tokens read.
+fn timings_in(v: JsonValueH) -> OllTimings
+    OllTimings { total_duration_ns: json.get_int(v, "total_duration") ?? 0,
+                 load_duration_ns: json.get_int(v, "load_duration") ?? 0,
+                 prompt_eval_count: json.get_int(v, "prompt_eval_count") ?? 0,
+                 prompt_eval_duration_ns: 0, eval_count: 0, eval_duration_ns: 0 }
 
 // A buffered body as embeddings.
 //
@@ -149,7 +200,34 @@ pub struct OllEmbedding
 //         Err(_) => false
 // ```
 pub fn decode(body: Str) -> Result<OllEmbedding, OllFault> []
-    todo("ollama-nv.ollembed.decode")
+    let v = ollnd.parse(body)!
+    match ollnd.error_of(body)
+        Some(f) =>
+            return Err(f)
+        None    => 0
+    var rows: [[Float]] = []
+    match json.get_list(v, "embeddings")
+        Some(items) =>
+            for item in items
+                match json.to_list(item)
+                    None        =>
+                        return Err(OllMalformedReply("embeddings of numbers"))
+                    Some(cells) =>
+                        match row_of(cells)
+                            Some(row) => list.push(rows, row[:])
+                            None      =>
+                                return Err(OllMalformedReply("embeddings of numbers"))
+        None        =>
+            match json.get_list(v, "embedding")
+                Some(cells) =>
+                    match row_of(cells)
+                        Some(row) => list.push(rows, row[:])
+                        None      =>
+                            return Err(OllMalformedReply("embedding of numbers"))
+                None        =>
+                    return Err(OllMalformedReply("embeddings"))
+    Ok(OllEmbedding { model: json.get_str(v, "model") ?? "", vectors: rows,
+                      timings: timings_in(v) })
 
 // The dimension of the vectors, or 0 when there are none.
 //
@@ -166,7 +244,9 @@ pub fn decode(body: Str) -> Result<OllEmbedding, OllFault> []
 //     ollembed.dimension(e)
 // ```
 pub fn dimension(e: OllEmbedding) -> Int []
-    todo("ollama-nv.ollembed.dimension")
+    match list.first(e.vectors)
+        Some(v) => list.len(v)
+        None    => 0
 
 // Whether every vector has the same length and every coordinate is
 // finite.
@@ -183,7 +263,14 @@ pub fn dimension(e: OllEmbedding) -> Int []
 //     ollembed.is_well_formed(e)
 // ```
 pub fn is_well_formed(e: OllEmbedding) -> Bool []
-    todo("ollama-nv.ollembed.is_well_formed")
+    let width = dimension(e)
+    for v in e.vectors
+        if list.len(v) != width
+            return false
+        for x in v
+            if math.is_nan(x) or math.is_inf(x)
+                return false
+    true
 
 // The first vector, for the one-input case.
 //
@@ -196,4 +283,6 @@ pub fn is_well_formed(e: OllEmbedding) -> Bool []
 //         None    => 0
 // ```
 pub fn first(e: OllEmbedding) -> ?[Float] []
-    todo("ollama-nv.ollembed.first")
+    match list.first(e.vectors)
+        Some(v) => Some(v[:])
+        None    => None
