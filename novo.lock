@@ -4,12 +4,15 @@
 source = "registry"
 url = "https://registry.novo-lang.org"
 req = "^0.1.0"
-version = "0.1.0"
-hash = "4265f9e51f7897955af1809e2ccf5a75f22c217b18f7d77bca9919d5d2a5b45c"
+version = "0.1.1"
+hash = "0bfa8e2488bae1e30de9cfe9c94a94b7c570c9100718c19196b6a8c03b84f3b6"
 
 [llm-client-nv]
-source = "path"
-path = "../llm-client-nv"
+source = "registry"
+url = "https://registry.novo-lang.org"
+req = "^0.1.0"
+version = "0.1.0"
+hash = "94eb2e061df65e7343df501b9f414b89900aeecfbbf63dac13066c0ffbfeb434"
 
 [prompt-nv]
 source = "registry"
@@ -29,12 +32,12 @@ hash = "004aca32b0b7836108dde2e439500a43adc98764111a999c72cb2e92060b0a99"
 source = "registry"
 url = "https://registry.novo-lang.org"
 req = "^0.1.0"
-version = "0.1.0"
-hash = "b25a7fba00ffe9e28a35b969ed22f1a11c3dfa2e643f296c090568ec7226217d"
+version = "0.1.1"
+hash = "15f3170b83c04a620183e75fbbf521834b978348a773cac14760b9acd33b2f9e"
 
 [unicode-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
 req = "^0.1.4"
-version = "0.1.4"
-hash = "bc839c4dec2e823dd8162f00bfa56cdcc1a894c839129eef2b069d3cf73d5ea7"
+version = "0.1.5"
+hash = "2a35e4cd48de79133b9cc84d4301804692be3ff640905c1c438c0fb8f1f839d6"

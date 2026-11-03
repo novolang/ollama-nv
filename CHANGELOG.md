@@ -93,6 +93,12 @@ coverage over `src/` is 100% with no excused region.
   0.1.0 is published, `novo.toml` names it by path and `novo pkg publish`
   refuses the manifest; the line becomes `llm-client-nv = "^0.1.0"`.
 
+This release requires novo 0.23.0 or later.
+
+## 0.0.4 — 2026-10-28
+
+The dependency requirement is raised: `llm-client-nv` from ^0.0.2 to ^0.0.4, `prompt-nv` from ^0.0.1 to ^0.0.3.  The newest version of each builds with no migration warning under the 0.22.0 compiler, and the older one drew E2050, E2052 or E2055 warnings into this package's build.  No signature and no behaviour changed.
+
 ## 0.0.3 — 2026-10-25
 
 A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
